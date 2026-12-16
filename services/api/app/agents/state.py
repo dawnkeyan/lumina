@@ -107,6 +107,21 @@ class CoachState(TypedDict):
     micro_action: str
     safety: dict[str, Any]
 
+    # ---- 效果工程（评估 / 相似案例 / 人工审核 / 灰度）----
+    similar_cases: NotRequired[list[dict[str, Any]]]
+    assessment: NotRequired[dict[str, Any]]
+    confidence: NotRequired[float]
+    confidence_band: NotRequired[str]
+    tags: NotRequired[list[str]]
+    hitl: NotRequired[dict[str, Any]]
+    flag_assignments: NotRequired[dict[str, str]]
+    force_hitl: NotRequired[bool]
+    auto_commit_action: NotRequired[bool]
+
+    # ---- 业务工具（Java MCP 服务）----
+    commitment: NotRequired[dict[str, Any]]
+    tool_calls: NotRequired[list[dict[str, Any]]]
+
     # ---- 追踪 ----
     trace: list[dict[str, Any]]
     prompt_version: str
@@ -147,6 +162,17 @@ def make_initial_state(
         sections={},
         micro_action="",
         safety={},
+        similar_cases=[],
+        assessment={},
+        confidence=0.0,
+        confidence_band="",
+        tags=[],
+        hitl={},
+        flag_assignments={},
+        force_hitl=False,
+        auto_commit_action=False,
+        commitment={},
+        tool_calls=[],
         trace=[],
         prompt_version="",
         usage={"prompt_tokens": 0, "completion_tokens": 0},

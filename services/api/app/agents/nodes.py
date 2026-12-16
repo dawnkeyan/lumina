@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from typing import Any
@@ -24,8 +25,11 @@ from app.agents.safety import (
 from app.agents.state import CoachState, Intent
 from app.core.config import settings
 from app.core.logging import get_logger
+from app.harness.context import get_stream_sink
+from app.harness.errors import TurnCancelledError, TurnTimedOutError
 from app.llm.gateway import get_gateway
-from app.llm.schemas import LLMRequest, Message
+from app.llm.pricing import estimate_cost
+from app.llm.schemas import LLMRequest, Message, Usage
 from app.prompts.registry import get_registry
 from app.rag.context import assemble_context
 from app.rag.retriever import HybridRetriever, RetrievedChunk
@@ -37,6 +41,7 @@ _SECTION_PATTERN = re.compile(
     r"<(?P<name>共情|洞察|依据|微行动)>(?P<body>.*?)</(?P=name)>",
     re.DOTALL,
 )
+_SECTION_KEY_MAP = {"共情": "empathy", "洞察": "insight", "依据": "evidence", "微行动": "action"}
 _CITATION_PATTERN = re.compile(r"\[(\d+)\]")
 
 # Prompt 模板名 / 采样温度按意图映射。
@@ -206,16 +211,25 @@ async def crisis_node(state: CoachState) -> CoachState:
 # 3. retrieve
 # --------------------------------------------------------------------------- #
 async def retrieve_node(state: CoachState, session: Any = None) -> CoachState:
-    """检索节点：Query 改写 → 混合召回 → RRF → 精排 → 上下文组装。"""
+    """检索节点：Query 改写 → 混合召回 → RRF → 精排 → 上下文组装。
+
+    未注入 session 时（如离线评测 / 图单独调用）自行打开只读会话，
+    保证检索链路在任何调用方式下都不会静默跳过。
+    """
     started = time.perf_counter()
+    if session is None:
+        from app.db.session import session_scope
+
+        async with session_scope() as own_session:
+            return await _retrieve_with_session(state, own_session, started)
+    return await _retrieve_with_session(state, session, started)
+
+
+async def _retrieve_with_session(
+    state: CoachState, session: Any, started: float
+) -> CoachState:
     query = state["query"]
-    retriever = HybridRetriever(session) if session is not None else None
-
-    if retriever is None:
-        state["citations"] = []
-        _push_trace(state, "retrieve", started, {"skipped": "no_session"})
-        return state
-
+    retriever = HybridRetriever(session)
     try:
         sub_queries = await retriever.rewrite_query(query)
         # 工具的检索侧重追加到子查询后面。
@@ -320,31 +334,80 @@ async def generate_node(state: CoachState) -> CoachState:
         Message(role="user", content=_wrap_user_input(state["query"])),
     ]
 
-    try:
-        response = await gateway.chat(
-            LLMRequest(
-                messages=messages,
-                feature=f"chat:{intent}",
-                temperature=_temperature_for(intent),
-                max_tokens=settings.llm_max_tokens,
-                user_id=state.get("user_id"),
-                session_id=state.get("session_id"),
-                prompt_version=prompt_version,
-                trace_id=state.get("session_id"),
-                cache_namespace=f"chat:{intent}",
-                use_semantic_cache=intent in (Intent.KNOWLEDGE, Intent.CHITCHAT),
+    llm_request = LLMRequest(
+        messages=messages,
+        feature=f"chat:{intent}",
+        temperature=_temperature_for(intent),
+        max_tokens=settings.llm_max_tokens,
+        user_id=state.get("user_id"),
+        session_id=state.get("session_id"),
+        prompt_version=prompt_version,
+        trace_id=state.get("session_id"),
+        cache_namespace=f"chat:{intent}",
+        use_semantic_cache=intent in (Intent.KNOWLEDGE, Intent.CHITCHAT),
+    )
+
+    sink = get_stream_sink()
+    if sink is not None:
+        # Harness 真流式路径：逐 chunk 输出 message.delta，同时拼出完整回答
+        chunks: list[str] = []
+        usage_prompt = 0
+        usage_completion = 0
+        last_provider = ""
+        last_model = ""
+        try:
+            async for chunk in gateway.stream(llm_request):
+                if chunk.provider:
+                    last_provider = chunk.provider
+                if chunk.model:
+                    last_model = chunk.model
+                if chunk.usage.prompt_tokens:
+                    usage_prompt = chunk.usage.prompt_tokens
+                if chunk.usage.completion_tokens:
+                    usage_completion = chunk.usage.completion_tokens
+                if not chunk.content:
+                    continue
+                chunks.append(chunk.content)
+                await sink(chunk.content)
+            answer = "".join(chunks)
+            if not answer:
+                answer = _fallback_answer(intent, state)
+                await sink(answer)
+            usage_obj = Usage(prompt_tokens=usage_prompt, completion_tokens=usage_completion)
+            state["usage"] = {
+                "prompt_tokens": usage_prompt,
+                "completion_tokens": usage_completion,
+            }
+            state["cost_cny"] = estimate_cost(
+                last_provider or "mock", last_model or "unknown", usage_obj
             )
-        )
-        answer = response.content
-        state["usage"] = {
-            "prompt_tokens": response.usage.prompt_tokens,
-            "completion_tokens": response.usage.completion_tokens,
-        }
-        state["cost_cny"] = response.cost_cny
-    except Exception as exc:
-        logger.error("generate_failed", error=str(exc))
-        answer = _fallback_answer(intent, state)
-        state["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+        except (TurnCancelledError, TurnTimedOutError, asyncio.CancelledError):
+            raise
+        except Exception as exc:
+            logger.error("generate_stream_failed", error=str(exc))
+            answer = _fallback_answer(intent, state)
+            state["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
+            state["cost_cny"] = 0.0
+            if not chunks:
+                try:
+                    await sink(answer)
+                except Exception:
+                    logger.warning("generate_stream_fallback_sink_failed")
+    else:
+        try:
+            response = await gateway.chat(llm_request)
+            answer = response.content
+            state["usage"] = {
+                "prompt_tokens": response.usage.prompt_tokens,
+                "completion_tokens": response.usage.completion_tokens,
+            }
+            state["cost_cny"] = response.cost_cny
+        except (TurnCancelledError, TurnTimedOutError):
+            raise
+        except Exception as exc:
+            logger.error("generate_failed", error=str(exc))
+            answer = _fallback_answer(intent, state)
+            state["usage"] = {"prompt_tokens": 0, "completion_tokens": 0}
 
     sections = _parse_sections(answer)
     state["answer"] = answer
@@ -465,20 +528,36 @@ def _wrap_user_input(text: str) -> str:
 
 
 def _format_context(state: CoachState) -> str:
+    blocks: list[str] = []
     citations = state.get("citations", [])
-    if not citations:
-        return ""
-    blocks = []
-    for citation in citations:
+    if citations:
+        citation_blocks = []
+        for citation in citations:
+            citation_blocks.append(
+                f"[{citation['id']}] {citation['title']}（证据等级 {citation['evidence_level']}/5）\n"
+                f"    {citation['quote']}"
+            )
         blocks.append(
-            f"[{citation['id']}] {citation['title']}（证据等级 {citation['evidence_level']}/5）\n"
-            f"    {citation['quote']}"
+            "<参考资料>\n" + "\n".join(citation_blocks) + "\n</参考资料>\n"
+            "要求：只能在 <依据> 中引用已给出的编号，不得生成不存在的编号；"
+            "若参考资料不足以回答，明确说明并给出通用建议，不要编造依据。"
         )
-    return (
-        "<参考资料>\n" + "\n".join(blocks) + "\n</参考资料>\n"
-        "要求：只能在 <依据> 中引用已给出的编号，不得生成不存在的编号；"
-        "若参考资料不足以回答，明确说明并给出通用建议，不要编造依据。"
-    )
+
+    similar_cases = state.get("similar_cases") or []
+    if similar_cases:
+        case_lines = []
+        for case in similar_cases[:2]:
+            summary = str(case.get("answer_text") or "")[:120]
+            case_lines.append(
+                f"- 场景：{case.get('scenario', '')}｜标题：{case.get('title', '')}\n"
+                f"  可借鉴的干预思路：{summary}"
+            )
+        blocks.append(
+            "<相似案例参考>\n" + "\n".join(case_lines) + "\n</相似案例参考>\n"
+            "要求：相似案例只作为干预风格与行动设计的参考，"
+            "不要在 <依据> 中引用案例编号，也不要照搬原句。"
+        )
+    return "\n".join(blocks)
 
 
 def _format_history(history: list[dict[str, str]]) -> str:
@@ -512,15 +591,12 @@ def _temperature_for(intent: str) -> float:
 
 
 def _parse_sections(answer: str) -> dict[str, Any]:
-    """解析四段式输出协议。"""
+    """解析四段式输出协议，映射为英文结构键。"""
     sections: dict[str, Any] = {"empathy": "", "insight": "", "evidence": "", "action": ""}
     for match in _SECTION_PATTERN.finditer(answer):
-        name = match.group("name")
-        body = match.group("body").strip()
-        if name == "依据":
-            sections["evidence"] = body
-        else:
-            sections[name] = body
+        key = _SECTION_KEY_MAP.get(match.group("name"))
+        if key:
+            sections[key] = match.group("body").strip()
 
     # 兼容没有使用标签的自由格式
     if not any(sections.values()):

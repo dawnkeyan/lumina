@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
@@ -26,7 +27,9 @@ CsvList = Annotated[list[str], NoDecode]
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=(".env", "../../.env"),
+        # 后加载的文件优先级更高：仓库根的 .env 存放容器/团队默认值，
+        # .env.local 存放本机开发覆盖项（host 端口、mock provider 等），且已被 gitignore。
+        env_file=("../../.env", "../../.env.local", ".env", ".env.local"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -56,6 +59,7 @@ class Settings(BaseSettings):
     pgvector_table: str = "kb_chunks"
     embedding_dim: int = 1024
     embedding_batch_size: int = 32
+    # local=调用 EMBEDDING_BASE_URL 指向的 OpenAI 兼容服务；mock=本地确定性哈希向量（开发/离线）
     embedding_provider: str = "local"
     embedding_base_url: str = "http://localhost:8001/v1"
     embedding_api_key: str = "EMPTY"
@@ -90,6 +94,10 @@ class Settings(BaseSettings):
     llm_local_base_url: str = "http://localhost:8003/v1"
     llm_local_api_key: str = "EMPTY"
     llm_local_model: str = "lumina-intent-lora"
+    # 开发/离线环境使用的确定性 Mock 模型（零网络依赖，支持流式与结构化输出）。
+    # 生产环境保持 false，仅作为降级链最后一环启用。
+    llm_mock_enabled: bool = False
+    llm_mock_latency_ms: int = 0
 
     # ---------- ModelScope（魔搭）----------
     # 用于拉取基座模型 / 推送微调产物 / vLLM 直接从魔搭加载权重
@@ -114,7 +122,7 @@ class Settings(BaseSettings):
     llm_max_attempts: int = 3
 
     # ---------- Prompt ----------
-    prompt_dir: str = "../../packages/prompts"
+    prompt_dir: str = "packages/prompts"
 
     # ---------- 安全 ----------
     jwt_secret: str = "dev-only-secret-change-me"
@@ -144,8 +152,34 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
 
+    # ---------- Agent Harness ----------
+    harness_default_timeout_seconds: int = 120
+    harness_max_retries: int = 2
+    # 异步 Turn 通过 Redis 队列分发；不可用时回退进程内后台任务
+    harness_queue_enabled: bool = True
+    harness_queue_key: str = "lumina:harness:turns"
+    harness_worker_concurrency: int = 4
+    harness_sse_poll_interval_ms: int = 80
+    harness_sse_heartbeat_seconds: float = 10.0
+
+    # ---------- LLM 效果工程化 ----------
+    effect_taxonomy_path: str = "packages/labels/taxonomy.yaml"
+    effect_similar_cases_dataset: str = "packages/datasets/similar_cases/cases.jsonl"
+    effect_assessment_dataset: str = "packages/datasets/effect/assessment_cases.jsonl"
+    effect_similar_cases_top_k: int = 2
+    effect_similar_cases_min_similarity: float = 0.05
+    effect_structured_llm_enabled: bool = True
+    effect_hitl_confidence_threshold: float = 0.55
+    effect_sft_min_confidence: float = 0.8
+    effect_sft_export_path: str = "packages/datasets/sft/coach_sft.jsonl"
+
+    # ---------- Java MCP 业务服务 ----------
+    mcp_business_enabled: bool = False
+    mcp_business_url: str = "http://localhost:8090/mcp"
+    mcp_business_timeout_seconds: float = 5.0
+
     # ---------- 评测 ----------
-    eval_dataset_dir: str = "../../packages/datasets/golden"
+    eval_dataset_dir: str = "packages/datasets/golden"
     eval_batch_size: int = 20
     eval_concurrency: int = 4
     eval_fail_threshold: float = 0.15
@@ -165,6 +199,23 @@ class Settings(BaseSettings):
                 return v
             return [item.strip() for item in text.split(",") if item.strip()]
         return v
+
+    @property
+    def repo_root(self) -> Path:
+        """仓库根目录（本文件位于 services/api/app/core/config.py）。"""
+        return Path(__file__).resolve().parents[4]
+
+    def resolve_path(self, value: str | Path) -> Path:
+        """解析相对路径：优先当前目录（已存在则用），其次仓库根目录。
+
+        这样无论从仓库根还是 services/api 目录启动，都能找到 prompts/knowledge/datasets。
+        """
+        path = Path(value).expanduser()
+        if path.is_absolute():
+            return path
+        if path.exists():
+            return path.resolve()
+        return (self.repo_root / path).resolve()
 
     @property
     def is_production(self) -> bool:

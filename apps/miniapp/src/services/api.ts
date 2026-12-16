@@ -270,10 +270,83 @@ export type StreamEvent =
 /**
  * 流式对话。
  *
- * 微信小程序不支持 EventSource，用 wx.request 的 enableChunked 模式接收分块数据，
- * 手动按 SSE 帧解析（以 \n\n 分隔）。
+ * - 微信小程序：不支持 EventSource，用 wx.request 的 enableChunked 模式接收分块数据，
+ *   手动按 SSE 帧解析（以 \n\n 分隔）。
+ * - H5：用 fetch + ReadableStream 读取真流式响应，兼容移动端浏览器与桌面手机模式。
  */
 export function streamChat(
+  payload: ChatRequest,
+  onEvent: (event: StreamEvent) => void,
+  onComplete?: () => void,
+): () => void {
+  if (process.env.TARO_ENV === 'h5') {
+    return streamChatH5(payload, onEvent, onComplete);
+  }
+  return streamChatMini(payload, onEvent, onComplete);
+}
+
+function streamChatH5(
+  payload: ChatRequest,
+  onEvent: (event: StreamEvent) => void,
+  onComplete?: () => void,
+): () => void {
+  const controller = new AbortController();
+  const token = getToken();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+
+  const emitFrames = (frames: string[]) => {
+    for (const frame of frames) {
+      const event = parseSseFrame(frame);
+      if (event) onEvent(event);
+    }
+  };
+
+  void (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/chat/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Accel-Buffering': 'no',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+        emitFrames(frames);
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        emitFrames([buffer]);
+      }
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name;
+      if (name !== 'AbortError') {
+        onEvent({
+          type: 'error',
+          data: { code: 'NETWORK_ERROR', message: '连接失败，请重试' },
+        });
+      }
+    } finally {
+      onComplete?.();
+    }
+  })();
+
+  return () => controller.abort();
+}
+
+function streamChatMini(
   payload: ChatRequest,
   onEvent: (event: StreamEvent) => void,
   onComplete?: () => void,

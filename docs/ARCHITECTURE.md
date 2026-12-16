@@ -622,3 +622,26 @@ ops/docker/api.Dockerfile
 5. BadCase 驱动的迭代 SOP（见 [SOP.md](./SOP.md)）
 
 ---
+
+## 14. 平台工程升级（Agent Harness / 效果工程 / MCP 业务服务）
+
+> 详细接口、状态机与配置见 [PLATFORM_UPGRADE.md](./PLATFORM_UPGRADE.md)。
+
+在保持「积极心理学 AI 情绪教练」业务不变的前提下，补齐四块生产级底座：
+
+- **Agent Harness（`services/api/app/harness` + `/v1/harness/*`）**：
+  Workspace / Session / Turn / Message / ToolCall / Artifact 资源模型，
+  Turn 状态机 + 事件日志 + 检查点；支持 sync/async/stream、幂等、超时取消、
+  重试、断点恢复、人工审核与 SSE 重放。通用 Harness 通过 `Workflow` 协议与业务解耦，
+  业务步骤在 `app/agents/coach_workflow.py`。
+- **LLM 效果工程化（`services/api/app/effect` + `/v1/effect/*`）**：
+  统一标签体系（`packages/labels/taxonomy.yaml`）、相似案例 RAG、结构化输出与置信度分级、
+  HITL 审核队列、灰度开关、效果分析、离线评估、SFT 导出与 Turn 全链路审计。
+- **Java MCP 业务服务（`services/mcp-business`）**：
+  Java 21 + Spring Boot 3.3 + MySQL 8 + RabbitMQ，通过 MCP（`POST /mcp`）暴露 10 个工具；
+  承诺/预约状态机、幂等表、乐观锁、Outbox 事务消息与对账；
+  Python 侧在 `auto_commit_action` 开启时调用 `create_commitment` 并生成 ToolCall/Artifact/事件。
+- **多端与 AI 资产分离**：Taro 同码产出微信小程序与 H5（480px 手机壳适配）；
+  与业务无关的 AI 编码资产独立在 `ai-harness/`，业务规则仍在 `.qoder/` 与 `docs/`。
+
+---

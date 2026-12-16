@@ -403,6 +403,39 @@ data: {"code":"RATE_LIMITED","message":"请求过于频繁，请稍后再试"}
 
 ---
 
+## 平台工程扩展接口
+
+> 完整语义、状态机、请求/响应示例与配置项见 [PLATFORM_UPGRADE.md](./PLATFORM_UPGRADE.md)。
+
+### Agent Harness（`/v1/harness/*`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST / GET | `/workspaces`、`/workspaces/{id}` | 工作区 |
+| POST / GET | `/sessions`、`/sessions/{id}` | 会话 |
+| GET | `/sessions/{id}/messages`、`/sessions/{id}/turns` | 会话消息 / Turn 列表 |
+| POST | `/sessions/{id}/turns` | 创建 Turn，`mode = sync \| async \| stream`；支持 `Idempotency-Key` |
+| GET | `/turns/{id}` | Turn 状态与输出 |
+| POST | `/turns/{id}/cancel`、`/retry`、`/resume`、`/human-decision` | 取消 / 重试 / 断点恢复 / 人工审核 |
+| GET | `/turns/{id}/messages`、`/tool-calls`、`/artifacts`、`/events`、`/trace` | 子资源与追溯 |
+| GET | `/turns/{id}/stream` | SSE 事件流，支持 `after_seq` 与 `Last-Event-ID` 重放 |
+
+Turn 状态：`pending / running / waiting_tool / waiting_human / succeeded / failed / cancelled / timed_out`。
+
+### 效果工程（`/v1/effect/*`）
+
+- 标签与案例：`GET /taxonomy`、`GET|POST /cases`、`POST /cases/seed`、`POST /cases/search`
+- 人工审核：`GET /hitl/reviews`、`GET /hitl/stats`、`POST /hitl/reviews/{review_id}/resolve`
+- 灰度开关：`GET /flags`、`PUT /flags/{key}`、`POST /flags/preview`
+- 评估与数据：`GET /eval/analysis`、`POST /eval/assessment`、`POST /sft/export`、`GET /audit/{turn_id}`、`GET /config`
+
+### 客户端支撑（`/v1`）
+
+- `POST /auth/wechat`：开发态根据 `code` 返回确定性 dev token（上线前接入真实 `code2Session`）
+- `POST /track/events`：接收埋点事件 `{ "events": [{ "name": "...", ... }] }`，返回 `{ "ok": true, "accepted": n }`
+
+---
+
 ## 限流
 
 | 端点 | 限制 |

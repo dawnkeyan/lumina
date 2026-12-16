@@ -25,9 +25,13 @@ import sys
 
 from sqlalchemy import text
 
+# 确保扩展模块的 ORM 模型在 Base.metadata 中注册（create_all 建表）
+import app.effect.models
 from app.core.logging import get_logger
 from app.db.models import Base
 from app.db.session import dispose_engine, get_engine
+
+import app.harness.models  # noqa: F401  isort: skip
 
 logger = get_logger(__name__)
 
@@ -49,9 +53,10 @@ EXTRA_INDEX_SQL = [
     # BadCase 工作台：按状态筛选待处理
     "CREATE INDEX IF NOT EXISTS idx_badcases_open "
     "ON bad_cases (priority, created_at DESC) WHERE status IN ('open', 'processing')",
-    # 成本分析：按天聚合
+    # 成本分析：按天聚合（date_trunc 对 timestamptz 是 STABLE，不能直接建索引，
+    # 先转 UTC 日期再建表达式索引）
     "CREATE INDEX IF NOT EXISTS idx_llm_calls_created_date "
-    "ON llm_calls (date_trunc('day', created_at))",
+    "ON llm_calls (((created_at AT TIME ZONE 'UTC')::date))",
     # 情绪趋势：按用户取最近记录
     "CREATE INDEX IF NOT EXISTS idx_journal_recent ON journal_entries (user_id, occurred_at DESC)",
 ]

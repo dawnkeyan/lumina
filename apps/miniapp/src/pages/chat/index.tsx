@@ -30,6 +30,8 @@ export default function ChatPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  /** 控制 ScrollView 滚到底部（递增触发变更）。 */
+  const [scrollTop, setScrollTop] = useState(0);
   /** 当前激活的工具；null = 普通对话。 */
   const [activeTool, setActiveTool] = useState<{ id: string; name: string } | null>(null);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
@@ -57,7 +59,11 @@ export default function ChatPage() {
   });
 
   const scrollToBottom = () => {
-    setTimeout(() => scrollRef.current?.scrollTo({ scrollTop: 99999, duration: 200 }), 50);
+    setTimeout(() => {
+      scrollRef.current?.scrollTo({ scrollTop: 99999, duration: 200 });
+      // H5/小程序通用：更新 scrollTop 属性，确保内容增长后仍滚到底部
+      setScrollTop((prev) => prev + 99999);
+    }, 50);
   };
 
   const send = async () => {
@@ -108,11 +114,13 @@ export default function ChatPage() {
           case 'citation': {
             const citation = event.data as Citation;
             setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? { ...m, citations: [...(m.citations ?? []), citation] }
-                  : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== assistantId) return m;
+                const existing = m.citations ?? [];
+                // 同一文档可能命中多个分块，引用卡片按标题去重展示
+                if (existing.some((c) => c.title === citation.title)) return m;
+                return { ...m, citations: [...existing, citation] };
+              }),
             );
             break;
           }
@@ -169,6 +177,7 @@ export default function ChatPage() {
         className="chat-scroll"
         scrollY
         scrollWithAnimation
+        scrollTop={scrollTop}
       >
         {messages.length === 0 && (
           <View className="chat-empty">
