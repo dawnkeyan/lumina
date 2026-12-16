@@ -422,7 +422,48 @@ packages/datasets/golden/*.jsonl
 
 ---
 
-## 7. 相关文档
+## 7. 平台升级新增目录（摘要）
+
+详细说明见 [PLATFORM_UPGRADE.md](./PLATFORM_UPGRADE.md)。
+
+```
+lumina/
+├── ai-harness/                    # 与业务无关的 AI 编码工程资产（边界与用法见 README）
+│   ├── rules/ · commands/ · skills/ · agents/ · workflows/ · templates/
+├── services/api/app/
+│   ├── harness/                   # 通用 Agent Harness：模型/仓储/状态机/事件/运行时/队列/工作流协议
+│   ├── effect/                    # 效果工程：标签/案例/HITL/灰度/结构化评估/分析/SFT
+│   ├── mcp/client.py              # MCP 业务服务客户端（JSON-RPC over httpx）
+│   ├── agents/coach_workflow.py   # 业务工作流适配器（相似案例/评估/HITL/MCP 承诺）
+│   ├── api/v1/harness.py          # /v1/harness/* REST + SSE
+│   ├── api/v1/effect.py           # /v1/effect/*
+│   ├── api/v1/misc.py             # /v1/auth/wechat（开发态）与 /v1/track/events
+│   ├── schemas/harness.py · effect.py
+├── services/mcp-business/         # Java 21 + Spring Boot MCP 业务服务（端口 8090）
+│   ├── Dockerfile · pom.xml
+│   ├── src/main/java/com/lumina/mcp/{domain,mcp,service,config,util}/
+│   ├── src/main/resources/{application.yml,schema.sql}
+│   └── src/test/java/.../StateMachineTest.java
+├── services/api/tests/            # 新增 test_chat_stream_filter.py · test_mcp_client.py
+├── packages/
+│   ├── labels/taxonomy.yaml       # 效果工程标签体系
+│   └── datasets/{similar_cases,effect,sft}/
+├── apps/miniapp/src/index.html    # H5 入口模板（viewport / 标题 / 根字号修正）
+└── docs/PLATFORM_UPGRADE.md       # Harness / 效果工程 / Java MCP / 多端说明
+```
+
+| 我想改… | 主要文件 |
+| --- | --- |
+| Harness 状态机/事件/API | `app/harness/state_machine.py`、`runner.py`、`app/api/v1/harness.py` |
+| 业务工作流步骤 | `app/agents/coach_workflow.py` |
+| 效果工程标签/阈值 | `packages/labels/taxonomy.yaml`、`app/core/config.py`、`app/effect/` |
+| Java 业务工具/状态机 | `services/mcp-business/src/main/java/com/lumina/mcp/` |
+| 客户端 H5 手机壳适配 | `apps/miniapp/src/index.html`、`app.scss`、`config/index.ts` |
+| 通用 AI 工程规范 | `ai-harness/`（业务规则仍在 `.qoder/`） |
+
+---
+
+## 8. 相关文档
 
 | 想知道 | 看 |
 | --- | --- |
@@ -435,4 +476,5 @@ packages/datasets/golden/*.jsonl
 | 报警了怎么办 | [`RUNBOOK.md`](RUNBOOK.md) |
 | 要装什么、注册什么 | [`SETUP.md`](SETUP.md) |
 | 部署到云服务器 | [`DEPLOY_CLOUD.md`](DEPLOY_CLOUD.md) |
+| Harness / 效果工程 / MCP / 多端升级 | [`PLATFORM_UPGRADE.md`](PLATFORM_UPGRADE.md) |
 | AI 助手的项目记忆 | [`knowledge/README.md`](knowledge/README.md) |

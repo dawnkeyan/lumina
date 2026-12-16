@@ -62,7 +62,9 @@ class PromptRegistry:
     """Prompt 仓库。"""
 
     def __init__(self, prompt_dir: str | Path | None = None) -> None:
-        self.prompt_dir = Path(prompt_dir or settings.prompt_dir)
+        self.prompt_dir = (
+            Path(prompt_dir) if prompt_dir is not None else settings.resolve_path(settings.prompt_dir)
+        )
         self._cache: dict[str, PromptMeta] = {}
         self._loaded = False
 

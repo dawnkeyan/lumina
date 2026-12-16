@@ -16,6 +16,71 @@ page {
     sans-serif;
 }
 
+/* #ifdef h5 */
+/* H5 手机模式：窄屏铺满，宽屏居中 480PX 手机壳（大写 PX 不参与 pxtransform 换算） */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: #ece7e0;
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  min-height: 100vh;
+}
+
+/* Taro H5 的根容器：必须显式定宽，否则 flex 下内部百分比宽度解析为 0 */
+.taro-tabbar__container {
+  width: 100%;
+  max-width: 480PX;
+  min-height: 100vh;
+  margin: 0 auto;
+  position: relative;
+}
+
+#app {
+  width: 100%;
+  max-width: 480PX;
+  min-height: 100vh;
+  background: $bg;
+  color: $text;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Helvetica Neue',
+    sans-serif;
+  box-shadow: 0 0 32px rgba(47, 43, 40, 0.08);
+  position: relative;
+  overflow-x: hidden;
+}
+
+.taro_router,
+.taro_page {
+  width: 100%;
+  max-width: 480PX;
+  margin: 0 auto;
+}
+
+/* 底部 tabBar 同样限制在手机壳宽度内 */
+.taro-tabbar__tabbar {
+  max-width: 480PX;
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%);
+}
+
+.taro-tabbar__panel {
+  width: 100%;
+  max-width: 480PX;
+  margin: 0 auto;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* #endif */
+
 /* ---------- 通用 ---------- */
 .section {
   margin-bottom: 40px;
@@ -737,3 +802,26 @@ page {
   font-size: 24px;
   color: $sub;
 }
+
+/* #ifdef h5 */
+/* H5 底部 tabBar 占 50PX，对话页高度需扣除，否则输入栏会被 tabBar 遮住 */
+.chat-page {
+  height: calc(100vh - 50PX);
+}
+
+.chat-scroll {
+  min-height: 0;
+}
+
+/* tabBar 未配置图标时隐藏空占位方框 */
+.weui-tabbar__icon {
+  display: none !important;
+}
+
+/* Taro H5 会把 disabled=false 渲染成 disabled="false"，避免误命中禁用态 */
+.chat-send[disabled='false'],
+.primary-button[disabled='false'] {
+  background: $primary;
+  color: #fff;
+}
+/* #endif */

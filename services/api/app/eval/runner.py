@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from app.core.config import settings
 from app.core.logging import get_logger
 from app.eval.metrics import (
     CaseResult,
@@ -49,7 +50,7 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 class EvalRunner:
     def __init__(self, dataset_dir: str | Path, *, use_llm: bool = True) -> None:
-        self.dataset_dir = Path(dataset_dir)
+        self.dataset_dir = settings.resolve_path(dataset_dir)
         self.use_llm = use_llm
         self.results: list[CaseResult] = []
 

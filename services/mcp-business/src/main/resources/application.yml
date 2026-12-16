@@ -1,0 +1,58 @@
+server:
+  port: ${MCP_BUSINESS_PORT:8090}
+  shutdown: graceful
+
+spring:
+  application:
+    name: lumina-mcp-business
+  datasource:
+    url: ${MYSQL_URL:jdbc:mysql://localhost:3306/lumina_business?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&characterEncoding=utf8}
+    username: ${MYSQL_USER:lumina}
+    password: ${MYSQL_PASSWORD:change-me-in-env}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 1
+      connection-timeout: 5000
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+      continue-on-error: false
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:lumina}
+    password: ${RABBITMQ_PASSWORD:change-me-in-env}
+    connection-timeout: 3000
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+lumina:
+  mcp:
+    server-name: lumina-mcp-business
+    server-version: 1.0.0
+  outbox:
+    exchange: lumina.business.events
+    poll-interval-ms: 3000
+    initial-delay-ms: 5000
+    batch-size: 20
+    max-attempts: 5
+  reconcile:
+    fixed-delay-ms: 30000
+    initial-delay-ms: 10000
+
+logging:
+  level:
+    root: INFO
+    com.lumina.mcp: INFO

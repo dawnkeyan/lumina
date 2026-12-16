@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta content="text/html; charset=utf-8" http-equiv="Content-Type">
+  <meta content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no,viewport-fit=cover" name="viewport">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-touch-fullscreen" content="yes">
+  <meta name="format-detection" content="telephone=no,address=no">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="theme-color" content="#F7F5F2">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+  <title>拾光 · Lumina</title>
+  <script><%= htmlWebpackPlugin.options.script %></script>
+  <script>
+    /* H5 手机壳最大宽度 480px：rem 根字号按手机壳宽度换算，避免桌面宽屏下文字被放大 */
+    (function () {
+      function fixRootFontSize() {
+        var w = Math.min(window.innerWidth, window.innerHeight, 480);
+        var size = (40 * w) / 750;
+        document.documentElement.style.fontSize = Math.max(20, Math.min(40, size)) + 'px';
+      }
+      window.addEventListener('resize', fixRootFontSize);
+      fixRootFontSize();
+    })();
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+</body>
+</html>

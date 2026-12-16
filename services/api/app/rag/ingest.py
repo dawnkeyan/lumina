@@ -124,35 +124,39 @@ class BM25Indexer:
     async def ensure_index(self, client: Any) -> None:
         """确保索引存在，且 mapping 正确。
 
-        mapping 里的 analyzer 用 IK 中文分词——默认的 standard 分词器
-        会把中文切成单字，BM25 精确匹配能力大幅下降。
+        mapping 优先用 IK 中文分词（需安装 analysis-ik 插件）；
+        标准 ES 镜像没有 IK 插件，此时自动降级到内置 cjk 分析器
+        （中文二元切分），保证 BM25 链路可用。
         """
-        mapping = {
-            "settings": {
-                "analysis": {
-                    "analyzer": {
-                        "ik_smart": {"type": "custom", "tokenizer": "ik_smart"},
-                        "ik_max_word": {"type": "custom", "tokenizer": "ik_max_word"},
+        def _mapping(content_analyzer: str, heading_analyzer: str) -> dict[str, Any]:
+            return {
+                "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+                "mappings": {
+                    "properties": {
+                        "chunk_id": {"type": "keyword"},
+                        "doc_id": {"type": "keyword"},
+                        "title": {"type": "text", "analyzer": content_analyzer},
+                        "content": {"type": "text", "analyzer": content_analyzer},
+                        "heading_path": {"type": "text", "analyzer": heading_analyzer},
+                        "tags": {"type": "keyword"},
+                        "evidence_level": {"type": "integer"},
                     }
-                }
-            },
-            "mappings": {
-                "properties": {
-                    "chunk_id": {"type": "keyword"},
-                    "doc_id": {"type": "keyword"},
-                    "title": {"type": "text", "analyzer": "ik_max_word"},
-                    "content": {"type": "text", "analyzer": "ik_max_word"},
-                    "heading_path": {"type": "text", "analyzer": "ik_smart"},
-                    "tags": {"type": "keyword"},
-                    "evidence_level": {"type": "integer"},
-                }
-            },
-        }
+                },
+            }
+
+        ik_mapping = _mapping("ik_max_word", "ik_smart")
+        cjk_mapping = _mapping("cjk", "cjk")
+
         resp = await client.head(f"/{self.index}")
         if resp.status_code == 200:
             logger.info("bm25_index_exists", index=self.index)
             return
-        resp = await client.put(f"/{self.index}", json=mapping)
+        resp = await client.put(f"/{self.index}", json=ik_mapping)
+        if resp.status_code in (200, 201):
+            logger.info("bm25_index_created", index=self.index, analyzer="ik")
+            return
+        # IK 插件缺失（analyzer [ik_max_word] not found）时降级到内置 cjk
+        resp = await client.put(f"/{self.index}", json=cjk_mapping)
         if resp.status_code not in (200, 201):
             logger.warning(
                 "bm25_index_create_failed",
@@ -161,7 +165,7 @@ class BM25Indexer:
                 body=resp.text[:200],
             )
         else:
-            logger.info("bm25_index_created", index=self.index)
+            logger.info("bm25_index_created", index=self.index, analyzer="cjk")
 
     async def index_chunks(
         self, client: Any, chunks: list[Chunk], docs: dict[str, Document]
@@ -286,8 +290,9 @@ async def _write_chunks(session: Any, chunks: list[Chunk], vectors: list[list[fl
             "content": chunk.content,
             "token_count": chunk.token_count,
             "heading_path": chunk.heading_path,
-            "metadata": chunk.metadata,
-            "embedding": vector,
+            # psycopg 不直接适配 dict/list 到 jsonb/vector，统一转成文本再由 SQL 显式 CAST
+            "metadata": json.dumps(chunk.metadata, ensure_ascii=False),
+            "embedding": "[" + ",".join(f"{v:.6f}" for v in vector) + "]",
         }
         for chunk, vector in zip(chunks, vectors, strict=True)
     ]
@@ -301,7 +306,7 @@ async def _write_chunks(session: Any, chunks: list[Chunk], vectors: list[list[fl
                  heading_path, metadata, embedding)
             VALUES
                 (:id, :doc_id, :parent_id, :chunk_index, :content, :token_count,
-                 CAST(:heading_path AS text[]), CAST(:metadata AS jsonb), :embedding)
+                 CAST(:heading_path AS text[]), CAST(:metadata AS jsonb), CAST(:embedding AS vector))
             """
         ),
         rows,
@@ -331,7 +336,7 @@ async def ingest_knowledge_base(
     Returns:
         统计信息字典
     """
-    source_dir = source or "packages/knowledge"
+    source_dir = settings.resolve_path(source or "packages/knowledge")
 
     docs = load_documents(source_dir)
     if not docs:

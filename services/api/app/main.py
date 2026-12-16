@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging, get_logger
 from app.db.session import dispose_engine
+from app.harness.runtime import start_runtime, stop_runtime
 
 logger = get_logger(__name__)
 
@@ -22,7 +23,9 @@ logger = get_logger(__name__)
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # noqa: ARG001
     configure_logging()
     logger.info("app_starting", env=settings.app_env)
+    await start_runtime()
     yield
+    await stop_runtime()
     await dispose_engine()
     logger.info("app_stopped")
 
@@ -93,12 +96,15 @@ def register_exception_handlers(app: FastAPI) -> None:
 
 
 def register_routers(app: FastAPI) -> None:
-    from app.api.v1 import chat, health, journal, tools
+    from app.api.v1 import chat, effect, harness, health, journal, misc, tools
 
     app.include_router(health.router, prefix="/healthz", tags=["health"])
     app.include_router(chat.router, prefix="/v1/chat", tags=["chat"])
+    app.include_router(harness.router, prefix="/v1/harness", tags=["harness"])
+    app.include_router(effect.router, prefix="/v1/effect", tags=["effect"])
     app.include_router(journal.router, prefix="/v1/journal", tags=["journal"])
     app.include_router(tools.router, prefix="/v1/tools", tags=["tools"])
+    app.include_router(misc.router, prefix="/v1", tags=["client"])
 
 
 def register_metrics(app: FastAPI) -> None:

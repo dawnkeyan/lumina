@@ -40,6 +40,17 @@ export default defineConfig(async (merge) => {
     h5: {
       publicPath: '/',
       staticDirectory: 'static',
+      // H5 预览：hash 路由 + 手机模式端口（普通静态服务器也能直接打开）
+      router: { mode: 'hash' },
+      devServer: {
+        host: '0.0.0.0',
+        port: 10086,
+        allowedHosts: 'all',
+      },
+      // 模板见 src/index.html（Taro 仅在 src/index.html 存在时生成 H5 入口）
+      htmlPluginOption: {
+        title: '拾光 · Lumina',
+      },
       postcss: {
         autoprefixer: { enable: true, config: {} },
         cssModules: { enable: false },

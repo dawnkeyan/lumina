@@ -10,19 +10,35 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.deps import get_user_id
 from app.db.session import get_db
 from app.schemas.chat import JournalEntryCreate, JournalEntryOut
 
 router = APIRouter()
 
 
+async def _ensure_user(session: AsyncSession, user_id: str) -> None:
+    """保证用户存在（本地 demo 用户未走过微信登录时也能写日记）。"""
+    await session.execute(
+        text(
+            """
+            INSERT INTO users (id, wechat_openid, status, settings, created_at, updated_at)
+            VALUES (:uid, :openid, 'active', '{}'::jsonb, now(), now())
+            ON CONFLICT (id) DO NOTHING
+            """
+        ),
+        {"uid": user_id, "openid": f"local:{user_id}"},
+    )
+
+
 @router.post("/entries", response_model=JournalEntryOut, status_code=201)
 async def create_entry(
     payload: JournalEntryCreate,
     session: AsyncSession = Depends(get_db),
-    user_id: str = Depends(lambda: "demo-user"),
+    user_id: str = Depends(get_user_id),
 ) -> JournalEntryOut:
     """创建一条情绪记录。"""
+    await _ensure_user(session, user_id)
     entry_id = f"j_{uuid.uuid4().hex[:12]}"
     now = datetime.now(UTC)
     occurred_at = payload.occurred_at or now.isoformat()
@@ -65,7 +81,7 @@ async def timeline(
     start: str | None = None,
     end: str | None = None,
     session: AsyncSession = Depends(get_db),
-    user_id: str = Depends(lambda: "demo-user"),
+    user_id: str = Depends(get_user_id),
 ) -> dict[str, Any]:
     """按日聚合的时间线 + 统计。"""
     rows = (
@@ -80,8 +96,8 @@ async def timeline(
                     mode() WITHIN GROUP (ORDER BY emotion) AS dominant_emotion
                 FROM journal_entries
                 WHERE user_id = :uid
-                  AND (:start IS NULL OR occurred_at >= :start::timestamptz)
-                  AND (:end   IS NULL OR occurred_at <= :end::timestamptz)
+                  AND (CAST(:start AS timestamptz) IS NULL OR occurred_at >= CAST(:start AS timestamptz))
+                  AND (CAST(:end AS timestamptz) IS NULL OR occurred_at <= CAST(:end AS timestamptz))
                 GROUP BY 1
                 ORDER BY 1 DESC
                 LIMIT 180

@@ -53,6 +53,7 @@ Lumina 是一个**面向普通人的积极心理学 AI 情绪教练**。它不�
 | 检索 | pgvector 0.7 (HNSW) + Elasticsearch (BM25) + **RRF** | 向量管语义、BM25 管关键词，RRF 融合无需归一化 |
 | 精排 | bge-reranker-v2-m3 | 召回后重排，把正确答案顶到前面 |
 | 队列 | Redis 7 + arq | 画像抽取、摘要压缩、指标聚合都放异步 |
+| 业务后端 | Java 21 + Spring Boot 3.3 + MySQL 8 + RabbitMQ（MCP 服务） | 承诺/预约状态机、幂等、Outbox 事务消息、对账，通过 MCP 供 Python Agent 调用 |
 | 模型 | **混合供给**：云端 API 为主 + 本地 vLLM 自部署 | 成本与可控性平衡；本地跑 LoRA 微调模型 |
 | 微调 | PEFT/LoRA + **ms-swift**（ModelScope 魔搭生态） | 生态成熟，与魔搭深度集成，权重直接托管 |
 | 评测 | 确定性规则优先 + RAGAS + CI 门禁 | 能用规则判的绝不用模型判——LLM 判分本身不可靠 |
@@ -103,20 +104,25 @@ Lumina 是一个**面向普通人的积极心理学 AI 情绪教练**。它不�
 
 ```
 lumina/
-├── apps/miniapp/       微信小程序（Taro 4 + React 18 + TS）
-├── services/api/       后端服务（FastAPI + LangGraph + 混合 RAG）
+├── apps/miniapp/       微信小程序 + H5（Taro 4 + React 18 + TS，H5 适配手机模式）
+├── services/api/       后端服务（FastAPI + LangGraph + 混合 RAG + Agent Harness + 效果工程）
+├── services/mcp-business/  Java MCP 业务服务（Spring Boot + MySQL + RabbitMQ）
 ├── packages/
 │   ├── knowledge/      心理学知识库（Markdown）
 │   ├── prompts/        Prompt 定义（YAML，版本化）
-│   ├── datasets/       评测集与基线快照
+│   ├── labels/         效果工程标签体系（taxonomy.yaml）
+│   ├── datasets/       评测集、相似案例、结构化评估集、SFT 样例与基线快照
 │   └── models/         微调脚本 + ModelScope 集成
 ├── ops/                Docker / Prometheus / Grafana / OTel / 运维脚本
-├── docs/               PRD、架构、API、评测、SOP、运维手册
-└── .qoder/             项目级 AI 助手技能与规则
+├── docs/               PRD、架构、API、评测、SOP、运维手册、平台升级说明
+├── ai-harness/         与业务无关的 AI 编码工程资产（rules/commands/skills/agents/workflows）
+└── .qoder/             项目级 AI 助手技能与规则（业务规则优先）
 ```
 
 每个目录和文件的职责说明见
-**[`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)**。
+**[`docs/PROJECT_STRUCTURE.md`](docs/PROJECT_STRUCTURE.md)**；
+Agent Harness、效果工程、Java MCP 与 H5 手机模式的完整说明见
+**[`docs/PLATFORM_UPGRADE.md`](docs/PLATFORM_UPGRADE.md)**。
 
 ---
 
@@ -218,6 +224,7 @@ Lumina 面向的是**真实情绪困扰**的用户，安全不是加分项而是
 | [运维手册](docs/RUNBOOK.md) | 告警处置、故障预案、扩容 |
 | [环境准备](docs/SETUP.md) | 装什么、注册什么、拿哪些 Key |
 | [云部署](docs/DEPLOY_CLOUD.md) | 选型推荐 + 部署教程 + AI 运维指令模板 |
+| [平台升级](docs/PLATFORM_UPGRADE.md) | Agent Harness、效果工程、Java MCP 业务服务、H5 手机模式与 AI Harness 目录 |
 | [知识库](docs/knowledge/README.md) | 领域词汇、模块地图、开发约定、FAQ |
 
 ---

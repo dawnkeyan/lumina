@@ -11,6 +11,8 @@ import { api, getToken, setToken } from './api';
 
 export async function initAuth(): Promise<boolean> {
   if (getToken()) return true;
+  // H5 无 wx.login 能力：游客态直接使用，后端默认绑定 demo-user
+  if (process.env.TARO_ENV === 'h5') return false;
 
   try {
     const { code } = await Taro.login();

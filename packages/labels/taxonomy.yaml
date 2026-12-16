@@ -1,0 +1,53 @@
+version: 1
+name: lumina-coach
+description: Lumina 情绪教练效果工程标签体系（用于离线评测、HITL 路由、灰度分析与 SFT 数据筛选）
+dimensions:
+  intent:
+    description: 用户意图（与 app.agents.state.Intent 对齐）
+    values: [chitchat, knowledge, emotion_support, reflection, crisis, medical]
+  emotion:
+    description: 主导情绪（与情绪日记 emotion 枚举对齐）
+    values: [joy, calm, expectation, gratitude, fatigue, anxiety, sadness, anger]
+  topic:
+    description: 话题/触发域
+    values: [work, interpersonal, body, finance, self, future, sleep, study, family, meaning]
+  risk:
+    description: 风险等级（驱动 HITL 与安全策略）
+    values: [none, low, medium, high, critical]
+  confidence_band:
+    description: 回答置信度分级（由结构化评估计算）
+    values: [low, medium, high]
+  response_quality:
+    description: 回答质量标签
+    values:
+      - protocol_ok
+      - has_citation
+      - has_action
+      - guard_clean
+      - guard_flagged
+      - hitl_approved
+      - hitl_rejected
+  feedback_reason:
+    description: 用户负反馈原因
+    values:
+      - too_generic
+      - not_empathetic
+      - wrong_understanding
+      - no_action
+      - too_long
+      - unrelated
+      - other
+guidelines:
+  confidence:
+    high: ">= 0.80：结构完整、有引用、无守卫告警"
+    medium: "0.55 ~ 0.80：可用但存在轻微缺项"
+    low: "< 0.55：缺少引用/结构/守卫告警，触发人工审核"
+  hitl:
+    - "force_hitl=true 时强制进入人工审核队列"
+    - "hitl_gate 灰度开启且置信度低于阈值时进入人工审核"
+    - "风险等级 high/critical 或守卫告警时进入人工审核"
+  tagging_rules:
+    - "intent 标签形如 intent_<value>"
+    - "risk 标签形如 risk_<value>"
+    - "confidence 标签形如 confidence_<band>"
+    - "其余为 response_quality 标签"

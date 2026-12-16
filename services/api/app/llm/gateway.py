@@ -19,7 +19,7 @@ import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, TypeVar
 
 from pydantic import BaseModel
@@ -32,7 +32,9 @@ from app.llm.provider import (
     BaseProvider,
     EmbeddingProvider,
     FatalProviderError,
+    LocalHashEmbeddingProvider,
     LocalProvider,
+    MockProvider,
     OpenAICompatProvider,
 )
 from app.llm.schemas import (
@@ -222,11 +224,16 @@ class LLMGateway:
         meter: Meter | None = None,
     ) -> None:
         self.providers: list[BaseProvider] = providers or self._default_providers()
-        self.embedding_provider: BaseProvider = EmbeddingProvider(
-            settings.embedding_base_url,
-            settings.embedding_api_key,
-            timeout=60,
-        )
+        if settings.embedding_provider in ("mock", "hash"):
+            self.embedding_provider: BaseProvider = LocalHashEmbeddingProvider(
+                settings.embedding_dim
+            )
+        else:
+            self.embedding_provider = EmbeddingProvider(
+                settings.embedding_base_url,
+                settings.embedding_api_key,
+                timeout=60,
+            )
         self.cache: Cache = cache or NullCache()
         self.meter: Meter = meter or Meter()
         self.breakers: dict[str, CircuitBreaker] = {
@@ -239,6 +246,9 @@ class LLMGateway:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _default_providers() -> list[BaseProvider]:
+        # 本地开发/离线显式指定 mock：跳过云端与本地模型，避免无意义的网络重试
+        if settings.llm_provider == "mock":
+            return [MockProvider(latency_ms=settings.llm_mock_latency_ms)]
         providers: list[BaseProvider] = [
             OpenAICompatProvider(
                 settings.llm_base_url,
@@ -254,6 +264,8 @@ class LLMGateway:
                     timeout=settings.llm_timeout,
                 )
             )
+        if settings.llm_mock_enabled:
+            providers.append(MockProvider(latency_ms=settings.llm_mock_latency_ms))
         return providers
 
     def _candidates(self, request: LLMRequest) -> list[BaseProvider]:
@@ -354,14 +366,12 @@ class LLMGateway:
         则发起一次「修复重试」（把错误信息回传给模型让它自己改）。
         """
         json_schema = schema.model_json_schema()
-        req = LLMRequest(
-            **{
-                **request.__dict__,
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {"name": schema.__name__, "schema": json_schema},
-                },
-            }
+        req = replace(
+            request,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": schema.__name__, "schema": json_schema},
+            },
         )
         response = await self.chat(req)
         try:
@@ -424,8 +434,6 @@ class LLMGateway:
     async def _stream_once(
         self, provider: BaseProvider, request: LLMRequest
     ) -> AsyncIterator[LLMResponse]:
-        if not isinstance(provider, OpenAICompatProvider):
-            raise FatalProviderError("该 provider 不支持流式")
         async for chunk in provider.stream_chat(request):
             yield chunk
 
@@ -444,6 +452,8 @@ class LLMGateway:
             return [request.model]
         if provider.name == "local":
             return [settings.llm_local_model]
+        if provider.name == "mock":
+            return ["lumina-mock"]
         chain = settings.effective_llm_fallbacks
         return chain[:1] if not settings.llm_fallback_models else chain
 

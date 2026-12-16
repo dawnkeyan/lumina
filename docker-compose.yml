@@ -26,6 +26,9 @@ x-common-env: &common-env
   SAFETY_CRISIS_DETECTION: ${SAFETY_CRISIS_DETECTION:-true}
   OTEL_ENABLED: ${OTEL_ENABLED:-true}
   OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+  MCP_BUSINESS_ENABLED: ${MCP_BUSINESS_ENABLED:-true}
+  MCP_BUSINESS_URL: ${MCP_BUSINESS_URL:-http://mcp-business:8090/mcp}
+  MCP_BUSINESS_TIMEOUT_SECONDS: ${MCP_BUSINESS_TIMEOUT_SECONDS:-5}
 
 x-logging: &default-logging
   driver: json-file
@@ -78,6 +81,78 @@ services:
     networks: [lumina]
     logging: *default-logging
 
+  # Java MCP 业务服务依赖：MySQL 8（承诺/预约状态与 Outbox）
+  mysql:
+    image: mysql:8.4
+    container_name: lumina-mysql
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-change-me-in-env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-lumina_business}
+      MYSQL_USER: ${MYSQL_USER:-lumina}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change-me-in-env}
+      TZ: UTC
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysqldata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$${MYSQL_ROOT_PASSWORD} --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [lumina]
+    logging: *default-logging
+
+  # Java MCP 业务服务依赖：RabbitMQ（Outbox 事件投递）
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    container_name: lumina-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-lumina}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-change-me-in-env}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_MGMT_PORT:-15672}:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [lumina]
+    logging: *default-logging
+
+  # 业务逻辑 MCP 服务（Java / Spring Boot）：微行动承诺、咨询预约、对账、Outbox
+  mcp-business:
+    build:
+      context: ./services/mcp-business
+      dockerfile: Dockerfile
+    container_name: lumina-mcp-business
+    environment:
+      MYSQL_URL: jdbc:mysql://mysql:3306/${MYSQL_DATABASE:-lumina_business}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectionTimeZone=UTC&forceConnectionTimeZoneToSession=true&characterEncoding=utf8
+      MYSQL_USER: ${MYSQL_USER:-lumina}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-change-me-in-env}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: 5672
+      RABBITMQ_USER: ${RABBITMQ_USER:-lumina}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-change-me-in-env}
+      TZ: UTC
+    depends_on:
+      mysql: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    ports:
+      - "${MCP_BUSINESS_PORT:-8090}:8090"
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8090/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    networks: [lumina]
+    logging: *default-logging
+
   # 轻量 BM25 检索：Quickwit（Rust 实现，ES 兼容 API，内存占用仅为 ES 的 1/10）
   # 资源紧张或需要完整 ES 生态时可切换到 elasticsearch 服务
   quickwit:
@@ -105,6 +180,8 @@ services:
       - bootstrap.memory_lock=true
     ulimits:
       memlock: { soft: -1, hard: -1 }
+    ports:
+      - "${ES_PORT:-9200}:9200"
     volumes:
       - esdata:/usr/share/elasticsearch/data
     networks: [lumina]
@@ -239,6 +316,8 @@ services:
 volumes:
   pgdata:
   redisdata:
+  mysqldata:
+  rabbitmqdata:
   quickwitdata:
   esdata:
   promdata:
