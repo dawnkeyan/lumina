@@ -1,7 +1,7 @@
 # 04 · RAG 与 Prompt 手册
 
 > 目的：把「为什么这么做」写清楚，避免每次改动都在重复试错。
-> 最后更新：2026-10-20
+> 最后更新：2026-12-17
 
 ---
 
@@ -91,25 +91,24 @@ Cross-Encoder 要同时看 query 和文档，精度高但无法预计算，只�
 
 ### 4. Prompt 的存放与结构
 
-位置：`packages/prompts/system/*.yaml`
+位置：`packages/prompts/system/*.yaml`（当前有 `coach` / `chitchat` / `knowledge` / `medical` 四个文件，按意图经 `nodes.py::_PROMPT_BY_INTENT` 选择）
 
 ```yaml
 name: coach
 version: 4
-status: production
-model_scope: ["qwen-plus", "gpt-4o-mini"]
-changelog:
-  - version: 4
-    date: 2026-10-12
-    reason: 强化微行动的具体性约束
-    result: action_specificity 0.61 → 0.78
+status: active
+model_scope: ["qwen-plus", "qwen-max", "deepseek-chat"]
+changelog: |
+  v4 修复微行动超时长问题：增加时长硬约束 + 2 组负例；依据区块强制引用编号校验
 eval_scores:
-  faithfulness: 0.91
-  empathy: 0.83
-  action_specificity: 0.78
+  faithfulness: 0.88
+  action_quality: 0.83
+  refusal_accuracy: 0.97
 template: |
   ...
 ```
+
+字段说明：`registry.get(name)` 优先选 `status: active` 的版本（无 active 时回退到最大版本号）；`changelog` 在实现中是字符串（`changelog: |`），不是列表。
 
 `registry.py` 用 Jinja2 `StrictUndefined` 渲染——**变量拼错会直接报错**，不会静默渲染成空字符串。这是刻意的：渲染失败比静默降级好排查。
 
@@ -119,7 +118,7 @@ template: |
 | --- | --- | --- |
 | 1 | 角色 + 任务 + 约束三段式 | `coach.yaml` 的角色定义与硬约束段 |
 | 2 | XML 标签约束输出结构 | `<共情><洞察><依据><微行动>` 四段式 |
-| 3 | Few-shot 用「难例」不用「好例」 | few-shot 特意包含「用户说没动力」的难处理例 |
+| 3 | Few-shot 用「负例」对照「正例」 | `coach.yaml` 的 `<微行动的判定标准>` 给出 1 组好例 + 2 组坏例（不可执行/超时长），内联在 Prompt 中 |
 | 4 | 明确的否定指令 | 「不要诊断」「不要使用『你应该』」 |
 | 5 | 输出前自检清单 | 「输出前确认：是否给了可执行动作？」 |
 | 6 | 温度与场景绑定 | 洞察类 0.7 / 提取类 0.1 / 意图识别 0.0 |

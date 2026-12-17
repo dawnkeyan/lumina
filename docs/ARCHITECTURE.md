@@ -402,11 +402,12 @@ class CoachState(TypedDict):
 
 ### 7.1 Prompt 分层
 
+当前落盘为 `packages/prompts/system/*.yaml` 共 4 个 Prompt（`coach` / `chitchat` / `knowledge` / `medical`），由 `nodes.py::_PROMPT_BY_INTENT` 按意图选择；`PromptRegistry` 用 `rglob("*.yaml")` 加载，后续如需拆分目录可直接识别。
+
 | 层 | 变更频率 | 版本化 | 存放 |
 | --- | --- | --- | --- |
-| System Prompt | 低 | 强版本化 | packages/prompts/system/*.yaml |
-| Domain Prompt（各场景） | 中 | 强版本化 | packages/prompts/domains/*.yaml |
-| Few-shot 示例 | 中 | 强版本化 | packages/prompts/fewshot/*.yaml |
+| 场景 Prompt（按意图分流） | 中 | 强版本化 | `packages/prompts/system/*.yaml`（coach / chitchat / knowledge / medical） |
+| Few-shot 示例 | 中 | 随所属 Prompt 版本化 | 内联在 `system/coach.yaml` 的正/负例段落；动态案例级 few-shot 由效果工程 `similar_cases` 提供（`packages/datasets/similar_cases/cases.jsonl`），无独立 `fewshot/*.yaml` |
 | 输出 Schema | 低 | 强版本化 | 代码内 Pydantic（单一事实源） |
 | 用户上下文模板 | 高 | 否（模板化注入） | 代码内 Jinja |
 
@@ -415,19 +416,22 @@ class CoachState(TypedDict):
 ### 7.2 版本管理机制
 
 ```yaml
-# packages/prompts/system/coach.v1.yaml
+# packages/prompts/system/coach.yaml（节选）
 name: coach
-version: 3
-description: 情绪教练主提示词
+version: 4
+description: 情绪教练主提示词（情绪支持 + 认知重构）
 changelog: |
   v1 初始版本
   v2 增加"微行动必须 <=5 分钟可完成"约束
   v3 强化危机场景的处理边界，增加"不提供医疗诊断"的明确声明
-model_scope: [qwen-plus, deepseek-chat]   # 该提示词在哪些模型上验证过
+  v4 修复微行动超时长问题：增加时长硬约束 + 2 组负例；依据区块强制引用编号校验
+model_scope: [qwen-plus, qwen-max, deepseek-chat]   # 该提示词在哪些模型上验证过
 eval_scores:
-  faithfulness: 0.86
-  action_quality: 0.79
+  faithfulness: 0.88
+  action_quality: 0.83
+  protocol_compliance: 0.98
   refusal_accuracy: 0.97
+  over_empathy_rate: 0.06
 ```
 
 - Prompt 变更必须**走 PR + 评测门禁**：CI 跑全量黄金集，与基线对比，核心指标跌幅 > 2% 则拒绝合并

@@ -101,8 +101,8 @@ Retrieval-Augmented Generation：先从知识库检索相关片段，再把片�
 ### Prompt 版本化
 Prompt 存放在 `packages/prompts/system/*.yaml`，每个文件带：
 
-- `version`：语义化版本号
-- `status`：draft / testing / production / deprecated
+- `version`：整数版本号（每次修改 +1）
+- `status`：`active` 表示生效版本（无 active 时回退到最大版本）
 - `changelog`：每次修改的原因与结论
 - `eval_scores`：该版本对应的评测指标
 
