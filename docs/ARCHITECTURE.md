@@ -9,40 +9,42 @@
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
 │                          客户端层                                         │
-│   微信小程序 (Taro 4 + React 18 + TS)          H5 (同码编译)               │
-│   ├ 情绪打卡   ├ AI 对话(SSE)   ├ 认知重构     ├ 时间线   ├ 测评           │
-│   └ 本地缓存(轻量)        └ 埋点 SDK(自研, 批量上报)                       │
+│   微信小程序 (Taro 4 + React 18 + TS)    H5 手机模式 (同码编译, 480px 壳)  │
+│   ├ 情绪打卡  ├ AI 对话(SSE)  ├ 时间线  ├ 我的                           │
+│   └ 本地缓存(轻量)  └ 埋点上报(/v1/track/events)  └ 开发态登录(H5 游客)    │
 └───────────────────────────────┬───────────────────────────────────────────┘
-                                │ HTTPS
+                                │ HTTPS / SSE
 ┌───────────────────────────────▼───────────────────────────────────────────┐
 │                          接入层 (Nginx)                                   │
-│   TLS 终止 · 限流(Lua) · 灰度路由(按 user_id 哈希) · 静态资源缓存          │
+│   TLS 终止 · 限流 · 灰度路由(按 user_id 哈希) · 静态资源缓存              │
 └───────────────────────────────┬───────────────────────────────────────────┘
 ┌───────────────────────────────▼───────────────────────────────────────────┐
 │                     应用层 (FastAPI · services/api)                        │
-│  ┌──────────┐ ┌───────────┐ ┌────────────┐ ┌──────────┐ ┌─────────────┐ │
-│  │ API 路由  │ │ 领域服务   │ │ Agent 编排 │ │ 评测流水线│ │ 管理后台 API │ │
-│  │ v1/      │ │ services/ │ │ agents/    │ │ eval/    │ │ admin/      │ │
-│  └────┬─────┘ └─────┬─────┘ └──────┬─────┘ └────┬─────┘ └──────┬──────┘ │
-│       │             │              │              │               │        │
-│  ┌────▼─────────────▼──────────────▼──────────────▼───────────────▼────┐  │
-│  │                    模型网关层 (app/llm)                              │  │
-│  │  路由/降级链 · 重试&退避 · 熔断 · 语义缓存 · Token计量 · 成本核算      │  │
-│  │  OpenAI-Compatible 适配器 │ 本地 vLLM 适配器 │ Embedding/Rerank 适配器│  │
-│  └────────┬───────────────────────────────┬────────────────────────────┘  │
-└───────────┼───────────────────────────────┼───────────────────────────────┘
-            │                               │
-┌───────────▼──────────────┐   ┌────────────▼──────────────────────────────┐
-│      数据层                │   │            模型层                       │
-│  PostgreSQL 16 + pgvector │   │  ┌────────────────────────────────────┐  │
-│  ├ 业务表(用户/记录/对话)  │   │  │ 云端 API: 通义/DeepSeek/智谱        │  │
-│  ├ kb_chunks(向量)        │   │  │ 本地 vLLM: LoRA 微调意图模型         │  │
-│  ├ llm_calls(调用审计)    │   │  │ Embedding: bge-m3 (TEI)             │  │
-│  └ bad_cases(质量闭环)    │   │  │ Rerank: bge-reranker-v2-m3           │  │
-│  Redis 7 (缓存/队列/限流)  │   │  └────────────────────────────────────┘  │
-│  Elasticsearch/Quickwit   │   └───────────────────────────────────────────┘
-│   └ BM25 全文索引
-└──────────────────────────┘
+│  ┌──────────────────── 接口层 API v1/ ──────────────────────────────────┐  │
+│  │ chat(兼容) · harness · effect · journal · tools · misc · health      │  │
+│  └───────────────────────────────┬──────────────────────────────────────┘  │
+│  ┌──────────────── 通用 Agent Harness (app/harness) ───────────────────┐  │
+│  │ Workspace/Session/Turn/Message/ToolCall/Artifact · Turn 状态机       │  │
+│  │ 事件日志 · 检查点 · 幂等 · 取消/重试/恢复 · 人工审核 · SSE 重放       │  │
+│  └──────┬─────────────────────────┬──────────────────────────┬─────────┘  │
+│  ┌──────▼──────────┐   ┌──────────▼───────────┐   ┌──────────▼─────────┐  │
+│  │ CoachWorkflow   │   │ 效果工程 (effect/)    │   │ 模型网关 (llm/)     │  │
+│  │ 业务工作流适配   │   │ 标签/相似案例/结构化   │   │ 路由/降级/熔断/缓存 │  │
+│  │ (复用 agents    │   │ 评估/置信度/HITL/灰度  │   │ 计量/成本归因       │  │
+│  │  LangGraph 节点)│   │ 效果分析/离线评测/SFT  │   │                    │  │
+│  └──────┬──────────┘   └──────────┬───────────┘   └──────────┬─────────┘  │
+└─────────┼─────────────────────────┼──────────────────────────┼────────────┘
+          │ MCP (JSON-RPC over HTTP)│                          │
+┌─────────▼──────────────────┐  ┌───▼──────────────────────┐  ┌▼────────────┐
+│ Java MCP 业务服务           │  │ 数据层                   │  │ 模型层       │
+│ services/mcp-business      │  │ PostgreSQL 16 + pgvector │  │ 云端 API     │
+│ Spring Boot 3.3 · 10 tools │  │ ├ 业务表 + Harness 表    │  │ 本地 vLLM    │
+│ 承诺/预约状态机 · 幂等表    │  │ ├ 效果工程表 / kb_chunks │  │ bge-m3 (TEI) │
+│ Outbox 事务消息 · 对账      │  │ Redis 7 (缓存/队列/限流) │  │ bge-reranker │
+│                            │  │ Elasticsearch (BM25)     │  │              │
+└──────┬──────────┬──────────┘  └──────────────────────────┘  └──────────────┘
+       ▼          ▼
+    MySQL 8    RabbitMQ (lumina.business.events / .audit)
 ```
 
 ---
@@ -51,9 +53,12 @@
 
 | 层 | 选型 | 理由 | 备选 / 何时换 |
 | --- | --- | --- | --- |
-| 小程序 | Taro 4 + React 18 + TypeScript | 跨端（微信/支付宝/H5）一套代码；React 生态与主流大模型应用教程一致，招聘市场认知度高 | uni-app（若团队 Vue 为主） |
+| 客户端 | Taro 4 + React 18 + TypeScript（微信小程序 + H5 手机模式） | 一套代码同时产出微信小程序与 H5；H5 以 480px 手机壳居中适配，支持游客态联调 | uni-app（若团队 Vue 为主） |
 | 后端框架 | FastAPI + Pydantic v2 | 原生 async；Pydantic v2 的 TypeAdapter/JSON Schema 能直接把 LLM 结构化输出契约化，节省大量手写校验 | NestJS（若需与现有 TS 体系统一） |
-| Agent 编排 | LangGraph | 显式状态图、条件边、checkpoint 持久化、human-in-the-loop，符合"可控 Agent"而非"黑盒 Agent"的工程诉求 | 自研轻量状态机（流量小可减依赖） |
+| Agent 编排 | LangGraph 状态图 + 自研 Agent Harness（Workflow 协议） | 核心节点复用 LangGraph 图；生产 Turn 由 Harness 提供持久化、事件日志、检查点、取消/重试/恢复与 SSE 重放，业务通过 Workflow 协议解耦 | 纯 LangGraph 运行时（缺少统一资源模型与断点恢复 API） |
+| 业务后端 | Java 21 + Spring Boot 3.3 + MCP（JSON-RPC） | 承诺/预约状态机、幂等、乐观锁、Outbox 与对账等强一致性逻辑独立于 Python Agent，通过 MCP 工具协议互通，可由不同语言/团队维护 | 继续纯 Python（事务与一致性能力较弱） |
+| 业务存储与消息 | MySQL 8.4 + RabbitMQ 3.13 | MySQL 承载承诺/预约/幂等/Outbox 等强事务数据；RabbitMQ TopicExchange 承载业务事件与审计消费 | PostgreSQL 同库分表（部署简单但边界模糊） |
+| 效果工程 | 标签体系 + 相似案例 RAG + 结构化评估 + HITL/灰度 | 让回答质量可度量、可审核、可灰度、可追溯，并支持 SFT 数据沉淀 | 仅靠人工抽检（无法规模化回归） |
 | RAG 框架 | 自研检索管线 + pgvector / elasticsearch | 框架抽象层多、难调优；RAG 的收益在检索策略而非框架，自研可精细控制召回-融合-重排-压缩每一环 | LlamaIndex（需要复杂文档解析时） |
 | 向量库 | pgvector 0.7+（HNSW + 迭代扫描） | 与业务库同实例，事务一致、备份统一、运维成本低。规模 < 500 万 chunk 完全够用 | Milvus（> 1000 万 chunk 时） |
 | 全文检索 | Elasticsearch 8 / Quickwit | BM25 对专有名词、罕见词（心理学术语）召回优于纯向量；Quickwit 是 Rust 实现，资源占用约为 ES 1/10，适合小机器 | PostgreSQL tsvector（中文分词效果差，不推荐） |
@@ -75,44 +80,59 @@
 ```
 lumina/
 ├── apps/
-│   └── miniapp/                    # Taro 4 小程序
-│       ├── src/pages/              # 页面（打卡/对话/重构/时间线/测评/我的）
-│       ├── src/components/         # 通用组件（情绪选择器/消息气泡/引用卡片）
-│       ├── src/services/           # API 客户端（生成式，含 TS 类型）
-│       ├── src/store/              # Zustand 状态
-│       └── src/utils/              # 埋点、格式化、SSE 解析
+│   └── miniapp/                    # 微信小程序 + H5（Taro 4 + React 18 + TS）
+│       ├── config/index.ts         # 构建配置（weapp / h5 手机模式 devServer）
+│       └── src/
+│           ├── index.html          # H5 入口模板（viewport / 标题 / 根字号修正）
+│           ├── app.ts · app.config.ts · app.scss  # 入口 / 路由 / 全局样式（含 H5 480px 壳）
+│           ├── pages/              # 首页 / 情绪日记 / 对话(SSE) / 时间线 / 我的
+│           ├── services/           # api.ts（含 H5 流式分支）/ auth.ts（H5 游客态）
+│           ├── stores/chat.ts      # 跨 tab 工具状态
+│           └── utils/track.ts      # 埋点上报
 ├── services/
-│   ├── api/                        # FastAPI 单体（模块化单体，MVP 不拆微服务）
-│   │   └── app/
-│   │       ├── main.py             # 应用装配
-│   │       ├── core/               # config / logging / security / errors / ratelimit
-│   │       ├── db/                 # session / models / init / seed
-│   │       ├── schemas/            # Pydantic 出入参契约
-│   │       ├── api/v1/             # 路由（chat / journal / reflection / strengths / admin）
-│   │       ├── services/           # 领域服务（用例层）
-│   │       ├── agents/             # LangGraph 图
-│   │       ├── llm/                # 网关 + provider 适配器 + 计费
-│   │       ├── rag/                # ingest / retriever / rerank / context
-│   │       ├── prompts/            # Prompt 模板与版本
-│   │       ├── eval/               # 评测 runner / metrics / datasets
-│   │       └── worker/             # 异步任务入口
-│   └── worker/                     # 独立 worker 镜像入口
+│   ├── api/                        # FastAPI 单体（AI/Agent 领域模块化单体）
+│   │   ├── app/
+│   │   │   ├── main.py             # 应用装配
+│   │   │   ├── core/               # config / logging / errors
+│   │   │   ├── db/                 # session / models（业务表）/ init_db / seed
+│   │   │   ├── schemas/            # chat / tools / harness / effect 契约
+│   │   │   ├── api/v1/             # chat / harness / effect / journal / tools / misc / health
+│   │   │   ├── services/           # 用例编排（chat_service）
+│   │   │   ├── harness/            # 通用 Agent Harness：模型/仓储/状态机/事件/运行时/队列/工作流协议
+│   │   │   ├── effect/             # 效果工程：标签/案例/HITL/灰度/结构化评估/分析/SFT
+│   │   │   ├── agents/             # LangGraph 图 + 节点 + safety + coach_workflow（业务工作流适配）
+│   │   │   ├── mcp/                # MCP 客户端（JSON-RPC over httpx）
+│   │   │   ├── llm/                # 网关 + provider 适配器 + 计费
+│   │   │   ├── rag/                # ingest / retriever / chunking / context
+│   │   │   ├── prompts/            # Prompt 模板与版本
+│   │   │   ├── eval/               # 评测 runner / metrics / gate / report
+│   │   │   └── worker/             # 异步任务入口
+│   │   └── tests/                  # 单元测试（含流式过滤 / MCP 客户端等）
+│   └── mcp-business/               # Java 21 + Spring Boot 3.3 MCP 业务服务（端口 8090）
+│       ├── Dockerfile · pom.xml
+│       ├── src/main/java/com/lumina/mcp/{domain,mcp,service,config,util}/
+│       ├── src/main/resources/{application.yml,schema.sql}
+│       └── src/test/java/.../StateMachineTest.java
 ├── packages/
 │   ├── prompts/                    # Prompt 源文件（YAML），版本入库
 │   ├── knowledge/                  # RAG 知识库源文件（Markdown + 许可标注）
-│   ├── datasets/golden/            # 黄金评测集（人工标注）
+│   ├── labels/taxonomy.yaml        # 效果工程标签体系
+│   ├── datasets/                   # golden / similar_cases / effect / sft
 │   └── models/                     # 微调数据构造与训练脚本
 ├── ops/
 │   ├── docker/                     # Dockerfile / nginx.conf
 │   ├── prometheus/ grafana/ otel/  # 观测栈
 │   └── scripts/                    # 部署、迁移、备份
-├── docs/                           # 文档层
+├── ai-harness/                     # 与业务无关的 AI 编码资产（rules/commands/skills/agents/workflows/templates）
+├── docs/                           # 文档层（含 PLATFORM_UPGRADE.md）
 ├── .github/workflows/              # CI/CD
-└── .qoder/                         # 项目级 Agent 技能与规则
+└── .qoder/                         # 项目级业务规则与技能
 ```
 
-> **为什么是模块化单体而不是微服务？**
-> MVP 阶段团队规模 1~3 人，微服务的运维/联调/分布式追踪成本远超收益。模块边界按领域划分（llm / rag / agents / services），未来若某模块（推荐引擎、异步推理）负载独立，**可直接整体抽出为独立服务**，因为依赖方向是单向的：api → services → agents → llm/rag → infra。
+> **为什么是模块化单体 + 独立 Java 业务服务？**
+> Python 侧（FastAPI）保持**模块化单体**：AI/Agent 领域的 llm、rag、agents、harness、effect 在一个进程内按单向依赖分层，避免多人团队过早拆分微服务的运维成本。
+> 强事务、强一致性的业务逻辑（承诺/预约状态机、幂等、Outbox、对账）独立为 `services/mcp-business`，通过 MCP 协议与 Python 解耦——它是有明确边界的单一业务服务，而不是把整个系统拆成微服务。
+> 依赖方向：api → harness/effect/services → workflow/agents → {llm, rag} → infra；Python 调 Java 只通过 `app/mcp` 客户端，不直接访问 MySQL。
 
 ---
 
@@ -372,8 +392,9 @@ class CoachState(TypedDict):
 ### 6.6 可观测与可回放
 
 - 每个节点执行后写 `agent_trace`（节点名、耗时、输入摘要、输出版本）
-- LangGraph checkpointer 使用 Postgres，保存每轮状态，支持**会话回放**与**断点续跑**
-- 支持从任意节点以"修改后的 state"重跑，用于 BadCase 归因实验
+- LangGraph 图保留 checkpointer 接入能力，供离线评测与兼容调用使用
+- 生产 Turn 由 Harness 编排：`CoachWorkflow` 复用同一组节点（`entry / crisis / retrieve / generate / guard / action / reflect`），并增加 `similar_cases / assess / commit_action` 步骤；每步写 `turn_events` 与 `turn_checkpoints`，支持断点恢复、取消/重试、人工审核与 SSE 事件重放（详见 §14 与 `docs/PLATFORM_UPGRADE.md`）
+- 支持从任意步骤以"修改后的 state"重跑，用于 BadCase 归因实验
 
 ---
 
@@ -533,18 +554,20 @@ ops/docker/api.Dockerfile
   FROM base AS runtime               # 精简、非 root、无编译器
 ```
 
-- 镜像推送到 GHCR：ghcr.io/lumina/api:<sha>
+- Python 镜像：`ops/docker/api.Dockerfile`（API / Worker 共用）；Java 业务镜像：`services/mcp-business/Dockerfile`（构建期执行 `mvn -q -B package`，状态机测试不过不产镜像）
+- 镜像推送到 GHCR：ghcr.io/lumina/api:<sha>（及 mcp-business:<sha>）
 - CI 中跑 `pytest + eval`，通过才构建镜像
 - 部署：`ops/scripts/deploy.sh`（SSH 拉取 + docker compose up -d + 健康检查 + 失败回滚上一 tag）
 
 ### 10.3 滚动与灰度
 
-- 灰度维度：功能 flag（`grayscale.py` 按 `sha1(user_id) % 100` 分桶）
-- 回滚：镜像 tag 回退 + Prompt 版本回退（两者独立回滚）
+- 灰度维度：功能 flag（`feature_flags` / `flag_assignments` + `app/effect/flags.py`，支持百分比与变体权重，逐 Turn 落库可追溯）
+- 回滚：镜像 tag 回退 + Prompt 版本回退 + 灰度开关关闭（相互独立）
 
 ### 10.4 数据库与向量库
 
-- Postgres 16 + pgvector，pg_dump 每日全量 + WAL 归档
+- Postgres 16 + pgvector 为主库，pg_dump 每日全量 + WAL 归档
+- MySQL 8.4（库 `lumina_business`）承载 Java MCP 业务数据，独立备份；RabbitMQ TopicExchange `lumina.business.events` 与审计队列 `lumina.business.audit` 支撑 Outbox 事件投递与核对
 - 迁移严格遵守：先加列（向后兼容）→ 双写 → 切读 → 删旧列（下一个版本）
 - 知识库 chunk 与业务表**同库不同 schema**，便于统一备份与权限隔离
 

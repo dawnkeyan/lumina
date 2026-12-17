@@ -1,46 +1,53 @@
 ># 02 · 架构地图
 
 > 目的：给出一张「文件级」的地图，改代码前先知道自己站在哪。
-> 最后更新：2026-10-20
+> 最后更新：2026-12-17
 
 ## 一、仓库全景
 
 ```
-perma/
-├── services/api/          # 后端服务（Python / FastAPI）
+lumina/
+├── services/api/          # 后端服务（Python 3.12 / FastAPI，AI/Agent 模块化单体）
 │   ├── app/
 │   │   ├── core/          # 配置、日志、错误
-│   │   ├── db/            # 数据访问与会话
+│   │   ├── db/            # 数据访问与会话（业务表 ORM + init_db/seed）
 │   │   ├── llm/           # 模型网关、供应商适配、计费
 │   │   ├── rag/           # 分块、检索、上下文组装
-│   │   ├── agents/        # LangGraph 状态与节点
+│   │   ├── agents/        # LangGraph 图与节点 + safety + coach_workflow（业务工作流适配）
+│   │   ├── harness/       # 通用 Agent Harness：模型/仓储/状态机/事件/运行时/队列/工作流协议
+│   │   ├── effect/        # 效果工程：标签/案例/结构化评估/置信度/HITL/灰度/分析/SFT
+│   │   ├── mcp/           # MCP 客户端（JSON-RPC over httpx，调 Java 业务服务）
 │   │   ├── prompts/       # Prompt 注册表（加载 YAML）
-│   │   ├── services/      # 用例编排
-│   │   ├── api/v1/        # HTTP 路由
-│   │   ├── schemas/       # Pydantic 契约
+│   │   ├── services/      # 兼容用例编排（ChatService + LangGraph）
+│   │   ├── api/v1/        # HTTP 路由：chat/harness/effect/journal/tools/misc/health
+│   │   ├── schemas/       # Pydantic 契约（含 harness/effect）
 │   │   ├── eval/          # 评测执行、指标、门禁
 │   │   └── worker/        # 异步任务进程
-│   └── tests/             # 单元测试
-├── apps/miniapp/          # 微信小程序（Taro 4 + React 18 + TS）
+│   └── tests/             # 单元测试（含流式过滤 / MCP 客户端）
+├── services/mcp-business/ # Java 21 + Spring Boot 3.3 MCP 业务服务（端口 8090）
+│   └── src/main/java/com/lumina/mcp/{mcp,service,domain,config,util}/
+├── apps/miniapp/          # 微信小程序 + H5 手机模式（Taro 4 + React 18 + TS）
 ├── packages/
 │   ├── prompts/system/    # 版本化 Prompt YAML
 │   ├── knowledge/         # 心理学知识库（Markdown + frontmatter）
-│   ├── datasets/golden/   # 黄金评测集 + baseline 快照
+│   ├── labels/            # 效果工程标签体系（taxonomy.yaml）
+│   ├── datasets/          # golden / similar_cases / effect / sft
 │   └── models/            # 微调数据构造与训练脚本
 ├── ops/                   # 镜像、编排、监控、脚本
-├── docs/                  # 产品与技术文档
+├── ai-harness/            # 与业务无关的 AI 编码工程资产
+├── docs/                  # 产品与技术文档（含 PLATFORM_UPGRADE.md）
 ├── docs/knowledge/        # 本知识库
-└── .qoder/                # AI 助手项目级技能与规则
+└── .qoder/                # 业务相关的 AI 助手技能与规则
 ```
 
 ## 二、分层与依赖方向
 
 ```
-api/v1  ──►  services/  ──►  agents/  ──►  llm/  ──►  provider
-   │             │              │            │
-   │             │              └─► rag/ ───┘
-   │             │                   │
-   └──► schemas/ └───────────────────┴──► db/
+api/v1 ──► harness / effect / services ──► agents/coach_workflow ──► {llm, rag, prompts} ──► core
+   │              │                               │                         │
+   │              └───────────────────────────────┴────────────────────────► db
+   │
+Python 业务逻辑 ──MCP(JSON-RPC)──► services/mcp-business ──► MySQL 8 / RabbitMQ
 ```
 
 **依赖只能从上往下**，禁止反向导入：
@@ -50,11 +57,32 @@ api/v1  ──►  services/  ──►  agents/  ──►  llm/  ──►  pr
 | `agents/` 导入 `api/v1/` | 领域层依赖传输层，换协议就要改领域逻辑 | 领域层返回纯数据结构，路由层负责序列化 |
 | `rag/` 导入 `agents/` | 检索层被编排逻辑污染，无法单独评测 | 检索层只接收 query，返回 chunks |
 | `llm/` 导入 `db/` | 网关被存储细节绑死，难以做 mock 测试 | 需要落库时由调用方（nodes）做 |
+| `harness/` 直接依赖具体业务节点 | 通用 Harness 必须与业务工作流解耦 | 通过 `Workflow` 协议注入；仅 `workflow.py` 注册表懒加载默认 `CoachWorkflow` |
+| Python 业务代码直连 MySQL | Java 业务服务是业务一致性的唯一入口 | 只经 `app/mcp/client.py` 调用 MCP 工具 |
 | 任何层导入 `core.config` 之外的具体实现 | 硬编码依赖 | 通过 `core.config.settings` 读取配置 |
 
 > `services/chat_service.py` 里用**局部 import**（函数体内 `from sqlalchemy import text`）是有意为之：避免模块级加载重量依赖，也方便测试时替换。
+> `app/effect` 为 HITL 恢复 Turn 会调用 `app/harness` 的 repository/runner——属于效果工程对 Harness 运行时的受控依赖。
 
 ## 三、一次对话的完整链路
+
+### 生产主链路：`/v1/harness/*`（Harness Turn 运行 `CoachWorkflow`）
+
+| 步 | 位置 | 职责 | 关键点 |
+| --- | --- | --- | --- |
+| 1 | `api/v1/harness.py` | 鉴权、参数校验 | 创建/查询 Workspace、Session、Turn；流式走 SSE |
+| 2 | `harness/runner.py` | 受理 Turn | 幂等键去重、deadline、取消标记；sync/async/stream 三模式 |
+| 3 | `harness/state_machine.py` | 状态机流转 | `pending → running → waiting_tool/waiting_human → succeeded/failed/cancelled/timed_out` |
+| 4 | `harness/workflow.py::get_workflow` | 取业务工作流 | 默认懒加载 `CoachWorkflow`；async 模式经 `harness/queue.py`（Redis）调度 |
+| 5 | `agents/coach_workflow.py` | 编排业务步骤 | `entry → (crisis) / retrieve → similar_cases → generate → guard → assess → action/commit_action → reflect`，节点复用 `agents/nodes.py` |
+| 6 | `effect/` | 效果与治理 | 案例检索、结构化评估/置信度、灰度分桶；低置信/高风险生成 `hitl_reviews` 挂起 `waiting_human` |
+| 7 | `mcp/client.py` | 调 Java 业务工具 | `commit_action` 开启时经 MCP `create_commitment`；记录 `agent_tool_calls` / `agent_artifacts` |
+| 8 | `harness/events.py` + `repository.py` | 事件与检查点 | 每步写 `turn_events`（append-only）与 `turn_checkpoints`，支撑 SSE 重放、重试与断点恢复 |
+| 9 | `harness/runner.py` | 结果落库 | 写 `agent_messages` / `agent_artifacts`，更新 Turn 状态与输出（失败可重试/取消/人工审核恢复） |
+
+> HITL 审核结论经 `app/effect/hitl.py` 调用 Harness 运行时从检查点恢复 Turn。
+
+### 兼容 / 离线评测链路：`POST /v1/chat`（ChatService + LangGraph）
 
 以 `POST /api/v1/chat` 为例：
 
@@ -108,16 +136,26 @@ api/v1  ──►  services/  ──►  agents/  ──►  llm/  ──►  pr
 | 门禁 | `app/eval/gate.py` | 改阈值、改只升不降规则 |
 | 评测报告 | `app/eval/report.py` | 改报告渲染格式、增加报告维度 |
 | 异步任务 | `app/worker/main.py` | 新增定时或队列任务 |
+| Harness 运行时 | `app/harness/runner.py`、`runtime.py`、`state_machine.py` | 改 Turn 生命周期、幂等、取消/重试/恢复 |
+| Harness 事件与检查点 | `app/harness/events.py`、`repository.py`、`models.py` | 改 SSE 事件、重放、断点恢复 |
+| Harness 队列/工作流协议 | `app/harness/queue.py`、`workflow.py` | 接异步队列、注册新 Workflow |
+| 业务工作流 | `app/agents/coach_workflow.py` | 改生产对话步骤（案例/评估/HITL/MCP 承诺） |
+| MCP 客户端 | `app/mcp/client.py` | 改 JSON-RPC 调用、超时与错误映射 |
+| 效果工程 | `app/effect/` | 改标签、案例、结构化评估、置信度、HITL、灰度、分析、SFT 导出 |
+| Java MCP 业务服务 | `services/mcp-business/src/main/java/com/lumina/mcp/` | 加业务工具、改状态机/幂等/Outbox/对账 |
+| 标签体系 | `packages/labels/taxonomy.yaml` | 加/改业务标签、场景、风险分级 |
+| 客户端 H5 适配 | `apps/miniapp/src/index.html`、`app.scss`、`config/index.ts` | 改 H5 手机壳、流式分支与构建配置 |
 
 ## 五、环境与编排
 
 | 文件 | 作用 |
 | --- | --- |
 | `.env.example` | 全部配置项的样例，**改配置项必须同步这里** |
-| `docker-compose.yml` | 开发编排，`profiles` 控制可选服务 |
+| `docker-compose.yml` | 开发编排：postgres/redis/mysql/rabbitmq/mcp-business/api/worker，`profiles` 控制可选服务 |
 | `docker-compose.prod.yml` | 生产编排：强制密码、限制资源、只暴露 nginx |
-| `Makefile` | 所有常用命令的统一入口 |
-| `ops/docker/api.Dockerfile` | 三阶段构建，非 root 运行 |
+| `Makefile` | 所有常用命令的统一入口（`make init` 只拉起 postgres + redis） |
+| `ops/docker/api.Dockerfile` | Python API/Worker 镜像，三阶段构建，非 root 运行 |
+| `services/mcp-business/Dockerfile` | Java MCP 服务镜像，构建期执行 `mvn -q -B package`（含状态机测试） |
 | `ops/scripts/deploy.sh` | 部署（构建→迁移→启动→健康→冒烟→失败回滚） |
 | `ops/scripts/rollback.sh` | 回滚（代码 + 可选数据库） |
 | `ops/scripts/smoke.sh` | 冒烟测试，含危机场景断言 |
@@ -129,7 +167,11 @@ docker compose --profile search up -d          # 启用 Elasticsearch
 docker compose --profile quickwit up -d        # 启用 Quickwit（轻量 BM25）
 docker compose --profile observability up -d   # 启用 Prometheus / Grafana / OTel
 docker compose --profile local-models up -d    # 启用本地嵌入与 vLLM
+docker compose --profile prod up -d            # 启用 Nginx 生产叠加（TLS/限流）
+docker compose up -d --build mcp-business      # 业务服务：连同 MySQL/RabbitMQ 一起拉起
 ```
+
+前端多端：小程序 `cd apps/miniapp && npm run dev:weapp`；H5 手机模式 `npm run build:h5` 后用静态服务器预览（480px 壳 + 开发态游客登录）。
 
 ## 六、扩展点：新增一个功能要动哪些文件
 
@@ -143,6 +185,15 @@ docker compose --profile local-models up -d    # 启用本地嵌入与 vLLM
 6. `packages/datasets/golden/` — 补评测用例
 7. `app/eval/metrics.py` — 如需新指标则加
 8. `docs/API.md` / `docs/ARCHITECTURE.md` — 同步文档
+
+### 扩展：平台升级模块
+
+- Harness 新能力：`app/harness/`（状态机/runner/events/queue）+ `app/api/v1/harness.py` + `tests/`
+- 业务工作流步骤：`app/agents/coach_workflow.py`（节点复用 `app/agents/nodes.py`）
+- 效果工程：`packages/labels/taxonomy.yaml`、`app/effect/`、`app/api/v1/effect.py`
+- Java 业务工具：`services/mcp-business/src/main/java/com/lumina/mcp/`（工具注册、服务、状态机、schema.sql）
+- 多端适配：`apps/miniapp/src/index.html`、`app.scss`、`config/index.ts`
+- 平台升级总览：[`docs/PLATFORM_UPGRADE.md`](../PLATFORM_UPGRADE.md)
 
 完整流程见 [`docs/SOP.md`](../SOP.md) 的 SOP-2。
 

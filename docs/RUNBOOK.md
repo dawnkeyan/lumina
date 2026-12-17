@@ -12,6 +12,9 @@
 | worker | — | ARQ 心跳（Redis） | postgres, redis |
 | postgres | 5432 | `pg_isready` | 磁盘 |
 | redis | 6379 | `redis-cli ping` | 内存 |
+| mysql | 3306 | `mysqladmin ping` | 磁盘 |
+| rabbitmq | 5672 / 15672(管理台) | `rabbitmq-diagnostics ping` | 磁盘 |
+| mcp-business | 8090 | `GET /healthz` | mysql, rabbitmq |
 | elasticsearch / quickwit | 9200 / 6333 | `/_cluster/health` | 磁盘 |
 | nginx | 80/443 | `curl -I` | api |
 | vllm (可选) | 8000 | `/health` | GPU |
@@ -42,6 +45,13 @@ docker compose exec postgres psql -U lumina -d lumina -c "SELECT state, count(*)
 # 缓存
 docker compose exec redis redis-cli --scan --pattern 'sem:*' | head
 docker compose exec redis redis-cli info memory | grep used_memory_human
+
+# Java MCP 业务服务 / MySQL / RabbitMQ
+curl -s localhost:8090/healthz | jq
+docker compose exec mysql mysql -ulumina -p"$MYSQL_PASSWORD" lumina_business \
+  -e "SELECT status, count(*) FROM commitments GROUP BY 1;"
+docker compose exec rabbitmq rabbitmqctl list_queues name messages consumers
+docker compose logs --since=1h mcp-business | grep -iE "error|exception"
 
 # 模型调用失败率
 docker compose exec postgres psql -U lumina -d lumina -c \
@@ -127,10 +137,10 @@ docker compose exec postgres psql -U lumina -d lumina -c \
 **应急**：
 
 ```bash
-# 开启单用户日预算
-export LLM_DAILY_BUDGET_CNY=200
-# 关闭语义之外的复杂功能
-export FEATURE_FLAG_REFLECTION=0
+# 在 .env 中确认语义缓存开启（成本主要杠杆），必要时临时关闭结构化评估 LLM
+SEMANTIC_CACHE_ENABLED=true
+# EFFECT_STRUCTURED_LLM_ENABLED=false
+docker compose up -d api worker
 ```
 
 ---
@@ -199,8 +209,8 @@ curl -s "$ELASTICSEARCH_URL/lumina-kb/_count" | jq
 **立即处置**：
 
 ```bash
-# 1. 关闭生成链路（只保留硬编码危机响应）
-export FEATURE_FLAG_CHAT=0
+# 1. 将模型网关切到 mock（不再调用真实 LLM；危机硬编码路径不受影响）
+#    在 .env 中设置 LLM_MOCK_ENABLED=true 后重建容器
 docker compose up -d api worker
 
 # 2. 核查影响范围
@@ -222,6 +232,25 @@ grep -rn "crisis" services/api/app/agents/ | head -20
 
 ---
 
+### 3.7 Java MCP 业务服务异常 / 工具调用失败
+
+**症状**：`/v1/harness/*` 的工具调用失败，`agent_tool_calls` 中 `provider='mcp'` 出现 `failed/timed_out`；或 `mcp-business` 容器不健康。
+
+**定位顺序**：
+
+1. `curl -s localhost:8090/healthz | jq` 与 `docker compose ps mcp-business mysql rabbitmq`
+2. `docker compose logs --since=30m mcp-business | grep -iE "error|exception"` 判断是依赖不通还是业务异常
+3. 查 `agent_tool_calls` 的 `request/response/error` 与 `idempotency_key`（同幂等键重试会重放结果）
+4. 核对 `.env` 中 `MCP_BUSINESS_URL` 与 `MYSQL_*` / `RABBITMQ_*` 一致
+
+**处置**：
+
+- 依赖未就绪：先确认 mysql/rabbitmq healthy，再 `docker compose restart mcp-business`
+- 单个业务工具持续失败：在 `.env` 中临时 `MCP_BUSINESS_ENABLED=false` 关闭承诺工具（对话主链路仍可服务），修复后恢复
+- 怀疑数据不一致：调用 MCP 工具 `reconcile_business_state` 对账，并检查 `outbox_events` 是否存在长期 `PENDING` 积压
+
+---
+
 ## 4. 发布与回滚
 
 ```bash
@@ -234,9 +263,10 @@ cat ops/.current-release
 # 回滚到上一版本
 bash ops/scripts/rollback.sh production
 
-# 只回滚 Prompt / 功能开关（秒级，不需重新部署）
-export FEATURE_FLAG_COACH_V4=0
-docker compose up -d api
+# 只回滚 Prompt / 灰度开关（秒级，不需重新部署）
+curl -X PUT localhost:8000/v1/effect/flags/coach_gray_style \
+  -H 'Content-Type: application/json' -d '{"enabled": false}'
+# 或关闭某个灰度能力（similar_cases / hitl_gate），恢复用 {"enabled": true}
 ```
 
 **回滚决策树**：
@@ -268,6 +298,11 @@ gunzip -c backup/lumina-2026-10-20.dump.gz | \
 
 # 仅恢复向量表
 pg_restore --data-only -t kb_chunks ...
+
+# MySQL 业务库备份（与 PostgreSQL 分开）
+docker compose exec -T mysql mysqldump -ulumina -p"$MYSQL_PASSWORD" lumina_business \
+  | gzip > backup/lumina_business-$(date +%F).sql.gz
+# 恢复：gunzip -c backup/lumina_business-YYYY-MM-DD.sql.gz | docker compose exec -T mysql mysql -ulumina -p"$MYSQL_PASSWORD" lumina_business
 ```
 
 **恢复演练**：每季度做一次，**演练记录要留档**（这能直接说明是否具备灾备意识且真的演练过）。
@@ -284,7 +319,8 @@ pg_restore --data-only -t kb_chunks ...
 - [ ] p95 延迟 < 2.5s，TTFT < 1.5s
 - [ ] 日成本在预算内
 - [ ] P0/P1 BadCase 是否有新增
-- [ ] 备份任务是否成功
+- [ ] 备份任务是否成功（PostgreSQL + MySQL）
+- [ ] `mcp-business` / MySQL / RabbitMQ 健康，`outbox_events` 无长期 PENDING 积压
 - [ ] 磁盘使用率 < 80%
 
 ### 每周
@@ -294,6 +330,7 @@ pg_restore --data-only -t kb_chunks ...
 - [ ] 知识库召回率抽检
 - [ ] 崩溃率（小程序）趋势
 - [ ] 评测全量跑一次并对比基线
+- [ ] 小程序与 H5 关键链路冒烟各一次
 
 ### 每月
 
@@ -314,6 +351,7 @@ pg_restore --data-only -t kb_chunks ...
 | 成本超标 | 日成本 > 预算 120% | P1 | §3.3 |
 | 连接池饱和 | 使用率 > 90% 持续 5min | P1 | §3.4 |
 | 检索坍塌 | `rag_inspect` 空结果率 > 20% | P1 | §3.5 |
+| MCP 业务服务异常 | `mcp-business /healthz` 失败或工具失败率 > 5% | P1 | §3.7 |
 | 磁盘告急 | 使用率 > 85% | P2 | 清理 |
 | 备份失败 | 任务非零退出 | P1 | 检查 |
 

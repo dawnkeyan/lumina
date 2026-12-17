@@ -1,15 +1,17 @@
 # 03 · 开发约定
 
 > 目的：让代码风格、命名、错误处理在项目内保持一致，降低评审成本。
-> 最后更新：2026-10-20
+> 最后更新：2026-12-17
 
 ## 一、语言与运行时
 
 | 项 | 约定 |
 | --- | --- |
 | Python | 3.12，全量 type hints，`from __future__ import annotations` |
+| Java | 21 + Spring Boot 3.3 + Maven；`mvn -q -B package`（测试随构建执行） |
 | 异步 | 一律 async（`async def` + `await`），同步调用必须显式包 `run_in_threadpool` |
 | TypeScript | strict 模式，禁止 `any`（必要时用 `unknown` + 类型收窄） |
+| 多端 | Taro 同码产出小程序与 H5；两端差异用条件编译（`/* #ifdef h5 */`）包裹，不复制页面 |
 | 行宽 | Python 100（ruff 配置），TypeScript 100 |
 | 字符串 | 全部显式 `encoding="utf-8"` |
 
@@ -104,7 +106,7 @@ score = sum(1.0 / (k + rank) for rank in ranks)
 
 - **所有配置从 `app/core/config.py` 的 `settings` 读取**，禁止在业务代码里 `os.getenv`。
 - 新增配置项必须同时加到 `.env.example`，并在 `config.py` 里有类型与默认值。
-- 布尔用 `bool`，开关类命名以 `ENABLED_` / `DISABLE_` 开头。
+- 布尔用 `bool`，新增开关沿用 `*_ENABLED` 或 `ENABLED_*` 命名（如 `MCP_BUSINESS_ENABLED`），避免同一组开关风格混用。
 - 有默认值且不敏感的项给默认值；**敏感项（密钥、密码）不给默认值**，缺失时启动即失败。
 
 ```python
@@ -130,6 +132,8 @@ timeout = int(os.getenv("LLM_TIMEOUT", "30"))
 - 迁移必须**向后兼容**：旧版本代码在新 schema 上仍能跑（先加列 → 双写 → 再删列，分三次发布）。
 - 所有查询显式写 `WHERE user_id = :uid`；越权防护是硬要求。
 - 涉及用户隐私的字段（如 `content`）在导出/日志/埋点中一律脱敏。
+- 强一致业务数据（承诺/预约/幂等/Outbox/对账）只存在 MySQL `lumina_business`，表结构由 `services/mcp-business/src/main/resources/schema.sql` 幂等管理；**Python 不得直连 MySQL**，只经 `app/mcp/client.py` 调 MCP 工具。
+- Harness 运行态表（`agent_*` / `turn_*`）与效果工程表（`similar_cases` / `hitl_reviews` / `feature_flags` / `flag_assignments`）在 PostgreSQL，由 `db/init_db.py` 注册 `Base.metadata.create_all` 建表；变更需同步 `docs/DATA_MODEL.md`。
 
 ## 七、Git 规范
 
@@ -191,6 +195,7 @@ Closes #128
 | 层级 | 位置 | 要求 |
 | --- | --- | --- |
 | 单元测试 | `services/api/tests/` | 每个新增公共函数至少 1 个用例；纯函数优先覆盖 |
+| Java 单元测试 | `services/mcp-business/src/test/java/` | 状态机迁移必须覆盖合法/非法路径；构建期自动执行 |
 | 契约测试 | `tests/` | API 响应结构变更需同步 |
 | 评测 | `packages/datasets/golden/` | Prompt/检索/模型改动必须补回归用例 |
 
@@ -210,3 +215,5 @@ Closes #128
 6. ❌ 直接改已发布的 Alembic 迁移。
 7. ❌ 在 `api/v1` 里写业务逻辑（应在 `services/`）。
 8. ❌ 提交 `reports/`、`eval_results/`、`ops/data/backups/` 等运行产物。
+9. ❌ Python 直接连接 MySQL 或绕过 `app/mcp/client.py` 调用业务服务。
+10. ❌ 在 `app/harness/` 中写死业务节点（应通过 `Workflow` 协议注入，业务步骤放 `app/agents/coach_workflow.py`）。

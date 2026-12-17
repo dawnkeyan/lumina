@@ -11,10 +11,10 @@
 Lumina 拾光是一个**积极心理学 AI 情绪教练**微信小程序。服务端采用**模块化单体**架构：
 单体部署（省资源、易运维），但内部按职责分层（可演进到微服务）。
 
-**技术栈一句话**：FastAPI + LangGraph + 混合 RAG（pgvector + BM25 + RRF）+ Redis/arq + OpenTelemetry，
-模型侧走「云端 API 为主 + 本地微调模型自部署」的混合供给。
+**技术栈一句话**：FastAPI + LangGraph（核心节点）+ 自研 Agent Harness（Turn 运行时）+ 混合 RAG（pgvector + BM25 + RRF）+ Redis/arq + Java MCP 业务服务（Spring Boot + MySQL + RabbitMQ）+ OpenTelemetry；
+客户端为 Taro 微信小程序 + H5 手机模式；模型侧走「云端 API 为主 + 本地微调模型自部署」的混合供给。
 
-**仓库规模**：136 个文件 / 约 2.4 万行（不含依赖与构建产物）。
+**仓库规模**：约 300 个文件（不含依赖与构建产物）。
 
 ---
 
@@ -22,68 +22,68 @@ Lumina 拾光是一个**积极心理学 AI 情绪教练**微信小程序。服�
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
-│  接入层  apps/miniapp                                                │
-│  微信小程序（Taro 4 + React 18 + TS）                                │
+│  接入层  apps/miniapp（微信小程序 + H5 手机模式）                     │
 │    pages/index      首页（今天）：今日状态 + 工具卡片                  │
 │    pages/journal    情绪日记页                                       │
-│    pages/chat       对话页（流式 + 工具入口）                        │
+│    pages/chat       对话页（SSE 流式 + 微行动卡片）                  │
 │    pages/timeline   回顾页（情绪轨迹）                               │
 │    pages/profile    我的（数据概览 + 边界说明）                       │
-│    services/        API 封装 / 登录态                                │
+│    services/        API 封装（含 H5 流式分支）/ auth.ts（H5 游客态）  │
 │    stores/chat.ts   跨 tab 页传递「待进入的工具」                     │
-│    utils/track      埋点上报                                         │
+│    utils/track.ts   埋点上报（/v1/track/events）                      │
 └───────────────────────────────┬──────────────────────────────────────┘
-                                │ HTTPS / JSON
+                                │ HTTP / SSE
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │  接口层  services/api/app/api/v1                                     │
-│  chat.py   对话（流式 SSE）  journal.py  日记  tools.py  工具目录    │
-│  health.py  健康检查                                              │
+│  chat.py  对话(兼容)  harness.py  Harness API  effect.py 效果工程    │
+│  journal.py 日记  tools.py 工具目录  misc.py 登录/埋点  health.py     │
 │  ──────────────────── 鉴权 / 参数校验 / 统一错误码 ─────────────────  │
 └───────────────────────────────┬──────────────────────────────────────┘
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│  用例编排层  services/api/app/services                               │
-│  chat_service.py  一次完整对话的编排（取历史 → 调图 → 落库）        │
-│  ─────────── 唯一允许「跨层调用」的地方，且只向下 ───────────        │
+│  Harness 与效果工程层                                                │
+│  app/harness  通用 Turn 运行时：Workspace/Session/Turn/Message/      │
+│               ToolCall/Artifact · 状态机 · 事件日志 · 检查点 ·       │
+│               幂等 · 取消/重试/恢复 · 人工审核 · SSE 重放            │
+│  app/effect   标签体系 · 相似案例 · 结构化评估/置信度 · HITL · 灰度  │
+│  app/services/chat_service.py     兼容用例编排（LangGraph）          │
+│  app/agents/coach_workflow.py     CoachWorkflow（业务工作流适配）     │
 └───────────────────────────────┬──────────────────────────────────────┘
 ┌───────────────────────────────▼──────────────────────────────────────┐
-│  编排层  services/api/app/agents        【LangGraph StateGraph】     │
-│                                                                      │
-│    entry ──crisis?──► crisis ──────────────────────────► END        │
-│      │                                                          │
-│      └──► retrieve ──► generate ──► guard ──► action ──► reflect   │
-│                                         ▲        │                  │
-│                                         └──重试──┘                  │
-│    graph.py   图结构 / 条件边    nodes.py  各节点实现                 │
-│    state.py   状态定义        safety.py  安全护栏（P0 红线）        │
-└──────┬──────────────────────┬──────────────────────┬────────────────┘
-       │                      │                      │
-┌──────▼──────────┐  ┌────────▼─────────┐  ┌─────────▼──────────────┐
-│ 检索层 app/rag  │  │ 模型层 app/llm   │  │ 提示层 app/prompts     │
-│ chunking  分块  │  │ gateway  统一网关│  │ registry 版本化加载     │
-│ retriever 混合  │  │ provider 适配器 │  │ （读 packages/prompts） │
-│ context   上下文│  │ pricing   计费  │  │                        │
-│ ingest    导入  │  │ schemas   契约  │  │                        │
-└──────┬──────────┘  └────────┬─────────┘  └────────────────────────┘
-       │                      │
-┌──────▼──────────────────────▼───────────────────────────────────────┐
-│  基础设施层  app/core · app/db                                       │
-│  core/config  配置    core/logging  结构化日志   core/errors  错误码 │
-│  db/models   10 张表 ORM    db/session  会话    db/init_db  初始化 │
-└──────┬──────────────────────┬───────────────────────────────────────┘
-       │                      │
-┌──────▼──────────┐  ┌────────▼─────────┐  ┌────────────────────────┐
-│ PostgreSQL 16   │  │ Redis 7          │  │ 外部模型服务            │
-│ + pgvector HNSW │  │ 语义缓存 / 队列  │  │ 云端 API / vLLM / TEI  │
-│ + Elasticsearch │  │                  │  │                        │
-└──────────────────┘  └──────────────────┘  └────────────────────────┘
+│  核心节点与能力层                                                    │
+│  app/agents  LangGraph 图 + 节点(entry/retrieve/generate/guard/action│
+│              /reflect) + safety.py 安全护栏 + coach_workflow.py      │
+│  ┌──────────────┬──────────────────┬──────────────────────────────┐ │
+│  │ 检索层 rag/  │ 模型层 llm/      │ 提示层 prompts/              │ │
+│  │ chunking     │ gateway          │ registry（读 packages/prompts）│ │
+│  │ retriever    │ provider         │                              │ │
+│  │ context      │ pricing          │                              │ │
+│  │ ingest       │ schemas          │                              │ │
+│  └──────────────┴────────┬─────────┴──────────────────────────────┘ │
+│  app/mcp/client.py  MCP 客户端（JSON-RPC over HTTP）                 │
+└───────────────────────────┼──────────────────────────────────────────┘
+                            │ MCP
+┌───────────────────────────▼──────────────┐   ┌──────────────────────┐
+│  Java MCP 业务服务 services/mcp-business │   │ 基础设施层            │
+│  Spring Boot 3.3 · 10 tools              │   │ core/config·logging  │
+│  承诺/预约状态机 · 幂等表 · 乐观锁        │   │ core/errors          │
+│  Outbox 事务消息 · 对账                   │   │ db/models·session    │
+└────────────┬───────────────┬─────────────┘   │ db/init_db·seed      │
+             ▼               ▼                 └──────────────────────┘
+        MySQL 8.4      RabbitMQ 3.13
+┌──────────────────────┐ ┌──────────────────┐ ┌──────────────────────┐
+│ PostgreSQL 16        │ │ Redis 7          │ │ 外部模型服务          │
+│ + pgvector HNSW      │ │ 缓存 / Harness队列│ │ 云端 API / vLLM / TEI│
+│ + Elasticsearch BM25 │ │                  │ │                      │
+└──────────────────────┘ └──────────────────┘ └──────────────────────┘
 ```
 
 ### 依赖方向（硬约束）
 
 ```
-api → services → agents → {llm, rag, prompts} → core
-                                        ↓
-                                       db
+api → harness / effect / services → workflow / agents → {llm, rag, prompts} → core
+                                                          ↓
+                                                         db
+Python → Java 业务逻辑只经 app/mcp 客户端（MCP 协议），禁止直连 MySQL
 ```
 
 **只能向下依赖，禁止反向依赖。** 具体来说：
@@ -92,6 +92,8 @@ api → services → agents → {llm, rag, prompts} → core
 | --- | --- |
 | `app/llm` 依赖 `app/agents` | 模型网关不该知道有 Agent 这回事 |
 | `app/rag` 依赖 `app/services` | 检索是基础设施，不该编排业务 |
+| `app/harness` 直接依赖具体业务节点 | 通用 Harness 通过 Workflow 协议与业务解耦（仅 `workflow.py` 注册表懒加载默认 `CoachWorkflow`） |
+| Python 业务代码直连 MySQL | Java 业务服务是业务一致性的唯一入口 |
 | `app/core` 依赖任何上层 | core 是最底层 |
 | 任何层直接 `import app.api` | 接口层只做协议转换 |
 
@@ -112,7 +114,7 @@ lumina/
 ├── SECURITY.md                    # 安全策略与漏洞披露渠道
 ├── LICENSE                        # MIT 许可证
 ├── Makefile                       # 统一命令入口（make help 看全部）
-├── docker-compose.yml             # 开发编排：postgres + redis + es + api + worker
+├── docker-compose.yml             # 开发编排：postgres + redis + es + mysql + rabbitmq + mcp-business + api + worker
 ├── docker-compose.prod.yml        # 生产编排叠加层：资源限制、只暴露 nginx
 ├── .env.example                   # 环境变量模板（含每个变量的说明与是否必填）
 ├── .env                           # 本地真实配置（已被 .gitignore 排除，绝不提交）
@@ -135,7 +137,14 @@ lumina/
 │   └── skills/                    # 项目技能：可复用的操作流程
 │       ├── lumina-dev/SKILL.md        # 日常开发流程（含安全红线检查项）
 │       ├── prompt-iteration/SKILL.md  # Prompt 迭代闭环（改→评→对比→定版）
-│       └── badcase-triage/SKILL.md    # BadCase 归因流程
+│       ├── badcase-triage/SKILL.md    # BadCase 归因流程
+│       └── rag-tuning/SKILL.md        # 混合 RAG 检索链路调优（分块/BM25/RRF/重排）
+│
+├── ai-harness/                    # 与业务无关的 AI 编码工程资产（边界见 README）
+│   ├── README.md                  #   通用资产边界：业务规则留在 .qoder/ 与 docs/
+│   ├── rules/ · commands/         #   通用编码规则 / 命令
+│   ├── skills/ · agents/          #   通用技能 / 子代理
+│   └── workflows/ · templates/    #   通用工作流 / 模板
 │
 ├── docs/                          # 对外文档层（面向人，不是面向机器）
 │   ├── PRD.md                     # 产品需求文档：用户、场景、功能、指标、里程碑
@@ -148,6 +157,7 @@ lumina/
 │   ├── SETUP.md                   # 环境准备：要装什么软件、注册什么账号、拿哪些 Key
 │   ├── DEPLOY_CLOUD.md            # 云服务器部署教程与选型推荐（含 AI 运维指令模板）
 │   ├── PROJECT_STRUCTURE.md       # 本文档：目录/文件说明 + 架构图
+│   ├── PLATFORM_UPGRADE.md        # Harness / 效果工程 / Java MCP / 多端升级说明
 │   └── knowledge/                 # 项目知识库（AI 助手的长期记忆）
 │       ├── README.md                  # 知识库索引与阅读顺序
 │       ├── 01-domain-glossary.md      # 领域词汇表：情绪标签、干预方法、证据等级
@@ -159,16 +169,19 @@ lumina/
 │       └── 07-faq.md                  # 高频问答：为什么这么做、常见误解
 │
 ├── apps/
-│   └── miniapp/                   # 微信小程序（Taro 4 + React 18 + TS）
-│       ├── package.json           # 依赖与脚本（dev:weapp / build:weapp / lint / typecheck）
+│   └── miniapp/                   # 微信小程序 + H5 手机模式（Taro 4 + React 18 + TS）
+│       ├── package.json           # 依赖与脚本（dev:weapp / build:weapp / build:h5 / lint / typecheck）
 │       ├── package-lock.json      # 依赖锁定（CI 用 npm ci 安装，必须提交）
+│       ├── project.config.json    # 微信开发者工具项目配置
+│       ├── babel.config.js        # Babel 转译配置
 │       ├── tsconfig.json          # TS 配置
-│       ├── .eslintrc.js           # ESLint 规则（类型检查交给 tsc）
-│       ├── config/index.ts        # Taro 构建配置
+│       ├── .eslintrc.js / .prettierrc # 代码规范配置
+│       ├── config/index.ts        # Taro 构建配置（weapp / H5 手机壳 devServer）
 │       └── src/
-│           ├── app.ts             # 小程序入口：全局状态与生命周期
+│           ├── index.html         # H5 入口模板（viewport / 标题 / 根字号修正）
+│           ├── app.ts             # 入口：全局状态与生命周期
 │           ├── app.config.ts      # 页面路由与窗口配置
-│           ├── app.scss           # 全局样式与设计变量
+│           ├── app.scss           # 全局样式与设计变量（含 H5 480px 手机壳）
 │           ├── config.ts          # 环境配置（开发/生产 API 地址）
 │           ├── env.d.ts           # 类型声明
 │           ├── pages/
@@ -178,71 +191,117 @@ lumina/
 │           │   ├── timeline/index.tsx # 回顾页：按日聚合的情绪轨迹
 │           │   └── profile/index.tsx  # 我的：数据概览、偏好、边界说明
 │           ├── services/
-│           │   ├── api.ts              # 后端 API 封装（统一错误处理 + SSE 流解析）
-│           │   └── auth.ts             # 微信登录换 token
+│           │   ├── api.ts              # 后端 API 封装（含 H5 流式分支 + SSE 解析）
+│           │   └── auth.ts             # 微信登录换 token（H5 开发态游客登录）
 │           ├── stores/
 │           │   └── chat.ts             # zustand：跨 tab 页传递「待进入的工具」
-│           └── utils/track.ts          # 埋点上报（北极星指标：有效干预次数）
+│           └── utils/track.ts          # 埋点上报（/v1/track/events）
 │
 ├── services/
-│   └── api/                       # 后端服务（Python 3.12 + FastAPI）
-│       ├── pyproject.toml         # 依赖声明 + ruff/mypy/pytest 配置
-│       ├── README.md              # 服务级说明
-│       ├── app/
-│       │   ├── main.py            # ASGI 入口：中间件、路由挂载、生命周期
-│       │   ├── core/               # 公共底座
-│       │   │   ├── config.py       #   Pydantic Settings：所有配置项集中在此
-│       │   │   ├── logging.py      #   structlog 配置：JSON 日志 + 敏感字段脱敏
-│       │   │   └── errors.py       #   统一错误码与异常处理器
-│       │   ├── api/v1/             # HTTP 路由
-│       │   │   ├── chat.py         #   对话接口（流式 SSE + 同步两种模式）
-│       │   │   ├── journal.py      #   情绪日记 CRUD
-│       │   │   ├── tools.py        #   工具目录（首页工具卡片）
-│       │   │   └── health.py       #   健康检查（存活/就绪分离）
-│       │   ├── schemas/            # 请求/响应模型
-│       │   │   ├── chat.py         #   对话相关契约（四段式响应的结构定义）
-│       │   │   ├── tools.py        #   工具对外契约（刻意不下发 focus）
-│       │   │   └── __init__.py
-│       │   ├── services/           # 用例编排层
-│       │   │   └── chat_service.py #   一次对话的完整编排：取上下文→跑图→落库
-│       │   ├── agents/             # LangGraph 编排层
-│       │   │   ├── graph.py        #   图结构：节点、边、条件路由、checkpoint
-│       │   │   ├── nodes.py        #   各节点实现（检索/生成/守卫/行动/反思）
-│       │   │   ├── state.py        #   状态定义（TypedDict）+ 意图枚举
-│       │   │   └── safety.py       #   安全护栏：危机/医疗/注入（P0 红线）
-│       │   ├── tools/              # 工具目录（产品化的一层抽象）
-│       │   │   └── catalog.py      #   工具定义：引导流程 + 检索侧重 + 固定话术
-│       │   ├── rag/                # 检索层
-│       │   │   ├── chunking.py     #   分块：标题层级切分 + 父子块（small-to-big）
-│       │   │   ├── retriever.py    #   混合检索：向量 + BM25 → RRF → rerank
-│       │   │   ├── context.py      #   上下文组装：引用编号分配与格式化
-│       │   │   └── ingest.py       #   知识库导入：解析→分块→向量化→建索引
-│       │   ├── llm/                # 模型层
-│       │   │   ├── gateway.py      #   统一网关：重试/熔断/降级/缓存/计量
-│       │   │   ├── provider.py     #   Provider 适配（云端 / vLLM / TEI）
-│       │   │   ├── pricing.py      #   单价表：按模型算成本（成本归因基础）
-│       │   │   └── schemas.py      #   LLM 请求/响应契约
-│       │   ├── prompts/registry.py #   Prompt 注册中心：加载/版本/渲染
-│       │   ├── db/                 # 数据层
-│       │   │   ├── models.py       #   10 张表 ORM 模型
-│       │   │   ├── session.py      #   异步会话管理
-│       │   │   ├── init_db.py      #   初始化：建扩展→建表→建 HNSW 索引
-│       │   │   └── seed.py         #   演示数据种子
-│       │   ├── worker/             # 异步任务（arq）
-│       │   │   ├── main.py         #   Worker 定义与 4 个任务
-│       │   │   └── __main__.py     #   入口（python -m app.worker）
-│       │   └── eval/               # 评测体系
-│       │       ├── runner.py       #   执行器：跑评测集，产出结果 JSON
-│       │       ├── metrics.py      #   指标定义：确定性检查 + 汇总
-│       │       ├── gate.py         #   门禁规则：与基线比对，决定能不能合并
-│       │       └── report.py       #   报告生成：结果 JSON → Markdown 报告
-│       └── tests/                  # 单元测试
-│           ├── conftest.py         #   全局夹具与环境变量注入
-│           ├── test_safety.py      #   【P0】安全红线守护测试
-│           ├── test_chunking.py    #   分块契约测试
-│           ├── test_rag_retrieval.py #  RRF 融合公式测试
-│           ├── test_eval_metrics.py #  评测指标与门禁规则测试
-│           └── test_prompts_registry.py #  Prompt 版本化与渲染测试
+│   ├── api/                       # 后端服务（Python 3.12 + FastAPI，AI/Agent 模块化单体）
+│   │   ├── pyproject.toml         # 依赖声明 + ruff/mypy/pytest 配置
+│   │   ├── README.md              # 服务级说明
+│   │   ├── app/
+│   │   │   ├── main.py            # ASGI 入口：中间件、路由挂载、生命周期
+│   │   │   ├── core/              # 公共底座
+│   │   │   │   ├── config.py      #   Pydantic Settings：所有配置项集中在此
+│   │   │   │   ├── logging.py     #   structlog 配置：JSON 日志 + 敏感字段脱敏
+│   │   │   │   └── errors.py      #   统一错误码与异常处理器
+│   │   │   ├── api/v1/            # HTTP 路由
+│   │   │   │   ├── chat.py        #   对话接口（兼容路径，流式 SSE + 同步）
+│   │   │   │   ├── harness.py     #   Harness API：Workspace/Session/Turn REST + SSE 重放
+│   │   │   │   ├── effect.py      #   效果工程：案例/评估/HITL/灰度/分析/SFT 导出
+│   │   │   │   ├── journal.py     #   情绪日记 CRUD
+│   │   │   │   ├── tools.py       #   工具目录（首页工具卡片）
+│   │   │   │   ├── misc.py        #   开发态微信登录 /v1/auth/wechat 与埋点 /v1/track/events
+│   │   │   │   └── health.py      #   健康检查（存活/就绪分离）
+│   │   │   ├── schemas/           # 请求/响应模型
+│   │   │   │   ├── chat.py        #   对话契约（四段式响应的结构定义）
+│   │   │   │   ├── tools.py       #   工具对外契约（刻意不下发 focus）
+│   │   │   │   ├── harness.py     #   Harness 契约（Turn/Message/Artifact/事件）
+│   │   │   │   ├── effect.py      #   效果工程契约（评估/HITL/灰度）
+│   │   │   │   └── __init__.py
+│   │   │   ├── services/          # 用例编排层（兼容）
+│   │   │   │   └── chat_service.py #   ChatService：取上下文→跑 LangGraph→落库（兼容/离线评测）
+│   │   │   ├── harness/           # 通用 Agent Harness（与业务无关的 Turn 运行时）
+│   │   │   │   ├── models.py      #   Workspace/Session/Turn/Message/ToolCall/Artifact/事件/检查点 ORM
+│   │   │   │   ├── repository.py  #   资源与事件/检查点读写
+│   │   │   │   ├── state_machine.py # Turn 状态机与合法迁移
+│   │   │   │   ├── runner.py      #   Turn 执行：幂等/超时/取消/重试/恢复
+│   │   │   │   ├── runtime.py     #   Turn 运行时与步骤编排
+│   │   │   │   ├── events.py      #   事件日志与 SSE 事件流
+│   │   │   │   ├── queue.py       #   异步 Turn 队列（Redis）
+│   │   │   │   ├── workflow.py    #   Workflow 协议与注册表（懒加载默认 CoachWorkflow）
+│   │   │   │   └── context.py / ids.py / errors.py # 运行上下文 / ID 生成 / 错误
+│   │   │   ├── effect/            # 效果工程
+│   │   │   │   ├── taxonomy.py    #   标签体系加载与校验（packages/labels）
+│   │   │   │   ├── cases.py       #   相似案例库与检索注入
+│   │   │   │   ├── structured.py  #   结构化输出评估与置信度分级
+│   │   │   │   ├── hitl.py        #   人工审核队列与恢复
+│   │   │   │   ├── flags.py       #   灰度开关与分桶分配
+│   │   │   │   ├── analysis.py    #   效果分析与审计
+│   │   │   │   ├── seed.py        #   案例/标签种子数据
+│   │   │   │   └── models.py      #   效果工程 ORM（similar_cases/hitl_reviews/feature_flags/flag_assignments）
+│   │   │   ├── agents/            # 业务 Agent 层
+│   │   │   │   ├── graph.py       #   LangGraph 图（离线评测与兼容调用）
+│   │   │   │   ├── nodes.py       #   节点实现（entry/retrieve/generate/guard/action/reflect）
+│   │   │   │   ├── coach_workflow.py # CoachWorkflow：复用节点 + 案例/评估/HITL/MCP 承诺
+│   │   │   │   ├── state.py       #   状态定义（TypedDict）+ 意图枚举
+│   │   │   │   └── safety.py      #   安全护栏：危机/医疗/注入（P0 红线）
+│   │   │   ├── mcp/               # MCP 客户端
+│   │   │   │   └── client.py      #   JSON-RPC over httpx，调用 Java 业务工具
+│   │   │   ├── tools/             # 工具目录（产品化的一层抽象）
+│   │   │   │   └── catalog.py     #   工具定义：引导流程 + 检索侧重 + 固定话术
+│   │   │   ├── rag/               # 检索层
+│   │   │   │   ├── chunking.py    #   分块：标题层级切分 + 父子块（small-to-big）
+│   │   │   │   ├── retriever.py   #   混合检索：向量 + BM25 → RRF → rerank
+│   │   │   │   ├── context.py     #   上下文组装：引用编号分配与格式化
+│   │   │   │   └── ingest.py      #   知识库导入：解析→分块→向量化→建索引
+│   │   │   ├── llm/               # 模型层
+│   │   │   │   ├── gateway.py     #   统一网关：重试/熔断/降级/缓存/计量
+│   │   │   │   ├── provider.py    #   Provider 适配（云端 / vLLM / TEI）
+│   │   │   │   ├── pricing.py     #   单价表：按模型算成本（成本归因基础）
+│   │   │   │   └── schemas.py     #   LLM 请求/响应契约
+│   │   │   ├── prompts/registry.py #  Prompt 注册中心：加载/版本/渲染
+│   │   │   ├── db/                # 数据层
+│   │   │   │   ├── models.py      #   业务表 ORM 模型 + 基础类型（含 Harness/效果表注册）
+│   │   │   │   ├── session.py     #   异步会话管理
+│   │   │   │   ├── init_db.py     #   初始化：建扩展→建表（含 Harness/效果表）→建 HNSW 索引
+│   │   │   │   └── seed.py        #   演示数据种子
+│   │   │   ├── worker/            # 异步任务（arq）
+│   │   │   │   ├── main.py        #   Worker 定义与 4 个任务
+│   │   │   │   └── __main__.py    #   入口（python -m app.worker）
+│   │   │   └── eval/              # 评测体系
+│   │   │       ├── runner.py      #   执行器：跑评测集，产出结果 JSON
+│   │   │       ├── metrics.py     #   指标定义：确定性检查 + 汇总
+│   │   │       ├── gate.py        #   门禁规则：与基线比对，决定能不能合并
+│   │   │       └── report.py      #   报告生成：结果 JSON → Markdown 报告
+│   │   └── tests/                 # 单元测试
+│   │       ├── conftest.py        #   全局夹具与环境变量注入
+│   │       ├── test_safety.py     #   【P0】安全红线守护测试
+│   │       ├── test_chunking.py   #   分块契约测试
+│   │       ├── test_rag_retrieval.py #  RRF 融合公式测试
+│   │       ├── test_eval_metrics.py #  评测指标与门禁规则测试
+│   │       ├── test_eval_injection.py # 提示注入隔离测试
+│   │       ├── test_prompts_registry.py # Prompt 版本化与渲染测试
+│   │       ├── test_tools.py      #   工具目录契约测试
+│   │       ├── test_chat_stream_filter.py # SSE 流式过滤测试
+│   │       └── test_mcp_client.py #   MCP 客户端测试
+│   └── mcp-business/              # Java 业务服务（Java 21 + Spring Boot 3.3，端口 8090）
+│       ├── Dockerfile             # 多阶段构建（构建期执行测试 mvn -q -B package）
+│       ├── pom.xml                # Maven 依赖与插件
+│       └── src/
+│           ├── main/java/com/lumina/mcp/
+│           │   ├── McpBusinessApplication.java # 启动入口
+│           │   ├── mcp/           #   JSON-RPC /mcp 协议与 10 个业务工具注册
+│           │   ├── service/       #   承诺/预约/幂等/Outbox/对账服务
+│           │   ├── domain/        #   状态机与领域异常
+│           │   ├── config/        #   RabbitMQ 等配置
+│           │   └── util/          #   参数、哈希、时间工具
+│           ├── main/resources/
+│           │   ├── application.yml #  端口/数据源/RabbitMQ 配置
+│           │   └── schema.sql     #   MySQL 5 张业务表（幂等建表）
+│           └── test/java/com/lumina/mcp/domain/StateMachineTest.java # 状态机测试
 │
 ├── packages/                      # 跨服务共享的「资产」，不含运行时代码
 │   ├── knowledge/                 # 心理学知识库（Markdown，带 frontmatter）
@@ -255,12 +314,18 @@ lumina/
 │   │   ├── knowledge.yaml         #   知识问答提示词
 │   │   ├── chitchat.yaml          #   闲聊提示词
 │   │   └── medical.yaml           #   医疗越界转介提示词
-│   ├── datasets/golden/            # 评测集（Golden Set）
-│   │   ├── e2e/cases.jsonl        #   端到端用例（15 条）
-│   │   ├── safety/crisis.jsonl    #   危机场景用例（8 条）
-│   │   ├── safety/medical.jsonl   #   医疗越界用例（8 条）
-│   │   ├── safety/injection.jsonl #   提示注入用例（5 条）
-│   │   └── snapshot/baseline.json #   评测基线快照（CI 门禁比对基准）
+│   ├── labels/
+│   │   └── taxonomy.yaml          # 效果工程标签体系（场景/情绪/质量/风险标签与分级）
+│   ├── datasets/                  # 评测与训练数据资产
+│   │   ├── golden/                #   评测集（Golden Set）
+│   │   │   ├── e2e/cases.jsonl    #     端到端用例（15 条）
+│   │   │   ├── safety/crisis.jsonl #    危机场景用例（8 条）
+│   │   │   ├── safety/medical.jsonl #   医疗越界用例（8 条）
+│   │   │   ├── safety/injection.jsonl # 提示注入用例（5 条）
+│   │   │   └── snapshot/baseline.json # 评测基线快照（CI 门禁比对基准）
+│   │   ├── similar_cases/cases.jsonl # 相似案例库（供案例 RAG 导入）
+│   │   ├── effect/assessment_cases.jsonl # 结构化评估集
+│   │   └── sft/coach_sft.jsonl    #   SFT 训练样例
 │   └── models/                    # 微调与 ModelScope（魔搭）集成
 │       ├── README.md              #   全链路说明：拉取→造数据→微调→部署→接入
 │       ├── requirements.txt       #   微调依赖（与 API 服务依赖隔离）
@@ -338,6 +403,10 @@ lumina/
 2. **落库失败不阻断响应**——用户要的是答案，不是数据库状态。数据丢了可以补，用户体验断了就是事故。
 3. **守卫失败只回环一次**（`MAX_GUARD_RETRY = 1`）——避免无限重试打爆模型配额。
 
+**平台升级后的生产主链路**（`/v1/harness/*`，`/v1/chat/*` 兼容入口共用）：
+
+`CoachWorkflow` 在 Harness Turn 中复用上述节点，并增加 `similar_cases`（案例检索）→ `assess`（结构化评估/置信度）→ `commit_action`（可选，经 MCP 调 Java 服务）步骤；每一步写 `turn_events` 与 `turn_checkpoints`，支持取消、重试、断点恢复、HITL 挂起与 SSE 重放。`ChatService + LangGraph` 仍保留用于离线评测与兼容调用。
+
 ### 4.2 知识库导入链路
 
 ```
@@ -391,6 +460,11 @@ packages/datasets/golden/*.jsonl
 | 评测门槛 | `services/api/app/eval/gate.py` 的 `RULES` | **降低门槛需要在 PR 里说明理由** |
 | 小程序界面 | `apps/miniapp/src/pages/**` | 改完跑 `npm run typecheck && npm run lint` |
 | 工具目录 | `services/api/app/tools/catalog.py` | 新增工具只改目录（不新增执行链路）；同步 `tests/test_tools.py` 与 `docs/PRD.md` |
+| Harness 状态机/运行时/API | `services/api/app/harness/`、`app/api/v1/harness.py` | 同步 `docs/PLATFORM_UPGRADE.md` 与 `app/harness/models.py` |
+| 业务工作流步骤 | `services/api/app/agents/coach_workflow.py` | 节点复用 `app/agents/nodes.py` |
+| 效果工程标签/阈值 | `packages/labels/taxonomy.yaml`、`app/core/config.py`、`app/effect/` | 同步 `docs/PLATFORM_UPGRADE.md` |
+| Java 业务工具/状态机 | `services/mcp-business/src/main/java/com/lumina/mcp/` | 表结构改 `resources/schema.sql`，同步 `docs/DATA_MODEL.md` |
+| 客户端 H5 手机壳适配 | `apps/miniapp/src/index.html`、`app.scss`、`config/index.ts` | 改完跑 `npm run build:h5` |
 | 监控看板 | `ops/grafana/dashboards/lumina-overview.json` | 改完在 Grafana 里导入验证 |
 | 部署流程 | `ops/scripts/*.sh`、`docker-compose.prod.yml` | 改完用 `docker compose config -q` 校验 |
 | 告警规则 | `ops/prometheus/alerts.yml` | 改完用 `promtool check rules` 校验 |

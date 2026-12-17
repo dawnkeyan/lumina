@@ -42,7 +42,7 @@
 
 ### 1.1 Docker（必需）
 
-**干什么用**：跑 PostgreSQL、Redis、Elasticsearch、Prometheus、Grafana 等中间件，以及打包部署后端服务。
+**干什么用**：跑 PostgreSQL、Redis、Elasticsearch、MySQL、RabbitMQ、Prometheus、Grafana 等中间件，构建 Java MCP 业务服务镜像，以及打包部署后端服务。
 
 | 系统 | 安装方式 |
 | --- | --- |
@@ -80,7 +80,7 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-### 1.3 Node.js 20（必需，仅小程序端需要）
+### 1.3 Node.js 20（必需，仅前端需要）
 
 ```bash
 brew install node@20     # macOS
@@ -89,11 +89,14 @@ nvm install 20           # 通用方案，推荐
 node --version            # 应为 v20.x
 ```
 
-小程序端依赖：
+前端工程依赖（微信小程序 + H5 手机模式共用）：
 
 ```bash
 cd apps/miniapp
 npm install
+npm run dev:weapp     # 微信小程序开发
+npm run build:h5      # 构建 H5 手机模式，产物在 dist/
+# H5 预览：python3 -m http.server 10086 -d dist 后浏览器打开 http://localhost:10086
 ```
 
 ### 1.4 微信开发者工具（必需，仅小程序端需要）
@@ -126,7 +129,9 @@ npm install
 | 服务 | 镜像 | 干什么用 | 能不要吗 | 生产环境建议 |
 | --- | --- | --- | --- | --- |
 | **PostgreSQL + pgvector** | `pgvector/pgvector:pg16` | 主数据库：用户、日记、对话记录；pgvector 扩展存知识库向量 | ❌ 不能 | 用云 RDS，或主备 + 自动备份 |
-| **Redis** | `redis:7-alpine` | ① 语义/精确缓存，节省 LLM 调用成本 ② 限流计数 ③ 异步任务队列（ARQ）④ 会话存储 | ❌ 不能（成本会失控） | 云 Redis 或自建，**必须设密码** |
+| **Redis** | `redis:7-alpine` | ① 语义/精确缓存，节省 LLM 调用成本 ② 限流计数 ③ 异步任务队列（ARQ）④ 会话存储 ⑤ Harness 异步 Turn 队列 | ❌ 不能（成本会失控） | 云 Redis 或自建，**必须设密码** |
+| **MySQL 8.4** | `mysql:8.4` | Java MCP 业务库（`lumina_business`）：承诺/预约状态机、幂等表、Outbox、对账 | ⭕ 不用业务工具可关 `MCP_BUSINESS_ENABLED=false` | 云 RDS MySQL 或自建主备 + 备份 |
+| **RabbitMQ 3.13** | `rabbitmq:3.13-management-alpine` | Java 业务服务 Outbox 事件投递（`lumina.business.events`）与审计队列（`lumina.business.audit`） | ⭕ 同上 | 生产开启账号密码与持久化 |
 | **Elasticsearch** | `elastic/elasticsearch:8.13` | BM25 关键词检索，补足向量检索在专业术语上的短板 | ⭕ 可用 Quickwit 替代 | 内存占用大（≥4G），资源紧张用 Quickwit |
 | **Quickwit** | `quickwit/quickwit` | 同上，但内存占用约为 ES 的 1/10，Rust 实现，ES 兼容 API | ⭕ 与 ES 二选一 | 资源紧张时首选 |
 | **MinIO** | `minio/minio` | S3 兼容对象存储，存日记附件、语音、导出文件 | ⭕ 早期可不要 | 用云 OSS/COS 替代 |
@@ -141,7 +146,7 @@ npm install
 
 | 场景 | CPU | 内存 | 磁盘 | GPU |
 | --- | --- | --- | --- | --- |
-| 本地开发（PG+Redis+API+小程序） | 4 核 | 8G | 20G | 不需要 |
+| 本地开发（PG+MySQL+RabbitMQ+Redis+API+小程序/H5） | 4 核 | 8G | 20G | 不需要 |
 | 本地开发 + ES + 观测栈 | 8 核 | 16G | 40G | 不需要 |
 | 云服务器（生产，调用云端 LLM） | 2 核 | 4G | 40G | 不需要 |
 | 云服务器（自部署 vLLM，7B 量化） | 4 核 | 16G | 60G | 1× 24G（如 RTX 4090 / A10） |
@@ -355,10 +360,31 @@ GRAFANA_PASSWORD=<强密码>
 | `MODELSCOPE_TOKEN` | ⭕ | 魔搭访问令牌 | 可读写你的模型仓库 |
 | `POSTGRES_PASSWORD` | ✅ | 自己生成 | 数据泄露 |
 | `REDIS_PASSWORD` | 生产 ✅ | 自己生成 | 缓存/任务队列被篡改 |
+| `MCP_BUSINESS_URL` | 生产 / 本地容器 ⭕ | docker-compose 或自己配置 | 流量指向错误服务 |
+| `MYSQL_PASSWORD` | 生产 ✅ | 自己生成 | 业务数据泄露/篡改 |
+| `RABBITMQ_PASSWORD` | 生产 ✅ | 自己生成 | 业务事件被伪造/窃听 |
 | `JWT_SECRET` | ✅ | 自己生成 | **可伪造任意用户 token** |
 | `WECHAT_SECRET` | ✅ | 小程序后台 | 可冒用小程序调用微信接口 |
 | `DEPLOY_SSH_KEY` | 部署 ✅ | 自己生成 | **服务器沦陷** |
 | `GITHUB_TOKEN` | CI ✅ | GitHub 设置 | 可推包/改代码 |
+
+### 4.10 业务服务（Java MCP）与 MySQL / RabbitMQ
+
+```bash
+MCP_BUSINESS_ENABLED=true
+MCP_BUSINESS_URL=http://localhost:8090/mcp   # compose 内为 http://mcp-business:8090/mcp
+MCP_BUSINESS_TIMEOUT_SECONDS=5
+
+MYSQL_DATABASE=lumina_business
+MYSQL_USER=lumina
+MYSQL_PASSWORD=<生成强密码>
+MYSQL_ROOT_PASSWORD=<生成强密码>
+
+RABBITMQ_USER=lumina
+RABBITMQ_PASSWORD=<生成强密码>
+```
+
+> Java 服务镜像由 `services/mcp-business` 自带的 `Dockerfile` 构建（构建期执行 `mvn -q -B package` 跑状态机测试），启动时按 `schema.sql` 幂等建表；`docker compose up -d --build mcp-business` 会连同 MySQL / RabbitMQ 一起拉起。
 
 ---
 
@@ -378,8 +404,9 @@ git clone https://github.com/dawnkeyan/perma.git perma && cd perma
 cp .env.example .env
 vim .env          # 至少填 LLM_API_KEY、JWT_SECRET、POSTGRES_PASSWORD
 
-# 4. 起依赖 + 建表
+# 4. 起依赖 + 建表（make init 只拉起 postgres + redis）
 make init
+docker compose up -d --build mcp-business   # 连同 MySQL/RabbitMQ 拉起并构建 Java 服务镜像
 
 # 5. 装后端依赖
 make bootstrap
@@ -392,6 +419,10 @@ make dev-api
 
 # 8. 起小程序（另开终端）
 cd apps/miniapp && npm install && npm run dev:weapp
+
+# 9. 或起 H5 手机模式（另开终端）
+cd apps/miniapp && npm run build:h5
+python3 -m http.server 10086 -d dist        # 浏览器打开 http://localhost:10086
 ```
 
 ### 5.2 部署到云服务器
@@ -474,6 +505,8 @@ bash ops/scripts/smoke.sh production
 | `docker compose up` 拉镜像超时 | 国内网络 | 配 registry-mirrors |
 | `pgvector` 镜像找不到向量扩展 | 用了官方 postgres 镜像 | 必须用 `pgvector/pgvector:pg16` |
 | 端口 5432/6379 被占 | 本机装了服务 | 改 `.env` 里 `POSTGRES_PORT` / `REDIS_PORT` |
+| 端口 3306/5672/15672/8090 被占 | 本机已装 MySQL/RabbitMQ 或服务已在跑 | 改 `.env` 里 `MYSQL_PORT` / `RABBITMQ_PORT` / `RABBITMQ_MGMT_PORT` / `MCP_BUSINESS_PORT` |
+| `mcp-business` 启动失败或一直 unhealthy | MySQL/RabbitMQ 未就绪或密码不一致 | `docker compose ps` 看依赖健康状态，确认 `.env` 中 `MYSQL_*` / `RABBITMQ_*` 一致后看 `docker compose logs mcp-business` |
 | `npm install` 报 `ERESOLVE` | npm 版本冲突 | 删 `package-lock.json` 重装，或用 `npm install --legacy-peer-deps` |
 | 小程序真机预览白屏 | 域名未配置 | 开发阶段勾选「不校验合法域名」 |
 | `pip install` 编译报错 | 缺 C 编译器 | `brew install build-essential` |
@@ -492,9 +525,11 @@ bash ops/scripts/smoke.sh production
 - [ ] 微信开发者工具已装、AppID 已申请
 - [ ] `.env` 已创建，`LLM_API_KEY` 已填
 - [ ] `make init` 成功
+- [ ] `docker compose ps` 中 mysql / rabbitmq / mcp-business 均为 healthy
 - [ ] `make kb-ingest` 成功（`kb_chunks` 有数据）
 - [ ] `make dev-api` 起来，`/healthz` 返回 200
 - [ ] 小程序能对话
+- [ ] H5 手机模式（`npm run build:h5`）能打开并对话
 
 **上云前**：
 
@@ -504,6 +539,8 @@ bash ops/scripts/smoke.sh production
 - [ ] `.env` 里所有生产密码已替换默认值
 - [ ] `JWT_SECRET` 已换成随机值
 - [ ] Redis 已设密码
+- [ ] MySQL / RabbitMQ 密码已替换默认值，MySQL 已纳入备份
+- [ ] `MCP_BUSINESS_ENABLED` / `MCP_BUSINESS_URL` 已按生产环境配置
 - [ ] `bootstrap.sh` 执行成功
 - [ ] `deploy.sh production` 成功
 - [ ] `smoke.sh` 全部通过（含危机场景断言）

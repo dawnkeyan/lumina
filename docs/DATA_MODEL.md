@@ -1,6 +1,9 @@
 # Lumina · 数据模型
 
-数据库：PostgreSQL 16 + pgvector 0.7
+- 主库：PostgreSQL 16 + pgvector 0.7（业务数据 / Harness 运行态 / 效果工程）
+- 业务库：MySQL 8.4 · `lumina_business`（Java MCP 业务服务独占；Python 只经 MCP 访问，不直连）
+- 消息：RabbitMQ 3.13（Outbox 业务事件 `lumina.business.events` 与审计队列 `lumina.business.audit`）
+
 字符集：UTF-8 / zh_CN；时区：Asia/Shanghai（存储 UTC，展示本地）
 
 ---
@@ -269,6 +272,215 @@ CREATE TABLE prompt_versions (
     UNIQUE (name, version)
 );
 ```
+
+### 2.8 平台升级新增表（Harness / 效果工程 / Java MCP）
+
+平台升级后新增三组表：Harness 运行态与效果工程在 **PostgreSQL 主库**（`db/init_db.py` 的 `Base.metadata.create_all` 自动建表），业务强一致数据在 **MySQL `lumina_business`**（由 `services/mcp-business/src/main/resources/schema.sql` 幂等建表）。
+
+#### 2.8.1 Harness 运行态（PostgreSQL，8 张）
+
+主键均为带前缀短 ID（`w_/s_/t_/m_/tc_/a_`），`turn_events.id` 为自增 BIGSERIAL。
+
+```sql
+-- 工作区：用户/组织隔离的会话与配置容器
+CREATE TABLE agent_workspaces (
+    id          TEXT PRIMARY KEY,                 -- w_<...>
+    owner_id    TEXT NOT NULL,
+    name        TEXT NOT NULL DEFAULT 'default',
+    description TEXT NOT NULL DEFAULT '',
+    config      JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (owner_id, name)
+);
+
+-- 会话
+CREATE TABLE agent_sessions (
+    id           TEXT PRIMARY KEY,                -- s_<...>
+    workspace_id TEXT NOT NULL REFERENCES agent_workspaces(id) ON DELETE CASCADE,
+    user_id      TEXT NOT NULL,
+    title        TEXT,
+    status       TEXT NOT NULL DEFAULT 'active',  -- active | archived
+    meta         JSONB NOT NULL DEFAULT '{}',
+    turn_count   INT NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_agent_sessions_workspace_time ON agent_sessions(workspace_id, updated_at);
+CREATE INDEX idx_agent_sessions_user_time ON agent_sessions(user_id, updated_at);
+
+-- Turn：一次完整的「输入 → 编排执行 → 输出」单元
+CREATE TABLE agent_turns (
+    id               TEXT PRIMARY KEY,            -- t_<...>
+    session_id       TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    workspace_id     TEXT NOT NULL,
+    user_id          TEXT NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'pending',
+    -- pending|running|waiting_tool|waiting_human|succeeded|failed|cancelled|timed_out
+    mode             TEXT NOT NULL DEFAULT 'sync',    -- sync | async | stream
+    input            JSONB NOT NULL DEFAULT '{}',
+    output           JSONB,
+    error            JSONB,
+    idempotency_key  TEXT,
+    request_hash     TEXT,
+    parent_turn_id   TEXT,
+    retry_of         TEXT,
+    deadline_at      TIMESTAMPTZ,
+    started_at       TIMESTAMPTZ,
+    finished_at      TIMESTAMPTZ,
+    cancel_requested BOOLEAN NOT NULL DEFAULT false,
+    retry_count      INT NOT NULL DEFAULT 0,
+    max_retries      INT NOT NULL DEFAULT 2,
+    current_step     TEXT,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX uq_agent_turns_idempotency ON agent_turns(session_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+-- Turn 内消息（用户输入 / 助手回复 / 工具结果）
+CREATE TABLE agent_messages (
+    id         TEXT PRIMARY KEY,                  -- m_<...>
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    user_id    TEXT NOT NULL,
+    role       TEXT NOT NULL,                     -- user | assistant | tool
+    content    TEXT NOT NULL DEFAULT '',
+    sections   JSONB,
+    citations  JSONB,
+    safety     JSONB,
+    meta       JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 工具调用（内置工具与远程 MCP 工具统一建模）
+CREATE TABLE agent_tool_calls (
+    id              TEXT PRIMARY KEY,             -- tc_<...>
+    turn_id         TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    session_id      TEXT NOT NULL,
+    tool_name       TEXT NOT NULL,
+    provider        TEXT NOT NULL DEFAULT 'builtin', -- builtin | mcp
+    request         JSONB NOT NULL DEFAULT '{}',
+    response        JSONB,
+    status          TEXT NOT NULL DEFAULT 'pending', -- pending|running|succeeded|failed|timed_out
+    error           TEXT,
+    attempt         INT NOT NULL DEFAULT 1,
+    latency_ms      INT,
+    idempotency_key TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at      TIMESTAMPTZ,
+    finished_at     TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX uq_agent_tool_calls_idempotency ON agent_tool_calls(turn_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+-- 结构化产物（回答、微行动计划、相似案例、人工审核结论等）
+CREATE TABLE agent_artifacts (
+    id         TEXT PRIMARY KEY,                  -- a_<...>
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL DEFAULT '',
+    content    TEXT NOT NULL DEFAULT '',
+    mime_type  TEXT NOT NULL DEFAULT 'text/plain',
+    meta       JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- append-only 事件日志：SSE 实时推送与 Last-Event-ID 重放的事实来源
+CREATE TABLE turn_events (
+    id         BIGSERIAL PRIMARY KEY,
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    seq        INT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload    JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (turn_id, seq)
+);
+
+-- 节点级状态快照：断点恢复与失败重试的依据
+CREATE TABLE turn_checkpoints (
+    id         TEXT PRIMARY KEY,
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    step       TEXT NOT NULL,
+    state      JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+#### 2.8.2 效果工程（PostgreSQL，4 张）
+
+```sql
+-- 相似案例库（案例级 few-shot 参考，带来源与质量分）
+CREATE TABLE similar_cases (
+    id            TEXT PRIMARY KEY,
+    title         TEXT NOT NULL,
+    scenario      TEXT NOT NULL DEFAULT 'general',
+    tags          TEXT[] NOT NULL DEFAULT '{}',   -- GIN 索引
+    input_text    TEXT NOT NULL,
+    answer_text   TEXT NOT NULL,
+    outcome       TEXT NOT NULL DEFAULT 'helpful', -- helpful|neutral|ineffective
+    quality_score REAL NOT NULL DEFAULT 0.8,
+    source        TEXT NOT NULL DEFAULT 'curated',
+    embedding     vector(1024),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 人工审核队列（低置信度 / 高风险 / 强制审核时生成）
+CREATE TABLE hitl_reviews (
+    id              TEXT PRIMARY KEY,
+    turn_id         TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    user_id         TEXT NOT NULL,
+    message_id      TEXT,
+    reason          TEXT NOT NULL DEFAULT '',
+    status          TEXT NOT NULL DEFAULT 'pending', -- pending|approved|rejected|expired
+    confidence      REAL NOT NULL DEFAULT 0.0,
+    confidence_band TEXT NOT NULL DEFAULT 'low',
+    risk_level      TEXT NOT NULL DEFAULT 'low',
+    tags            TEXT[] NOT NULL DEFAULT '{}',
+    assessment      JSONB NOT NULL DEFAULT '{}',
+    reviewer_id     TEXT,
+    note            TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at     TIMESTAMPTZ
+);
+
+-- 灰度开关
+CREATE TABLE feature_flags (
+    key             TEXT PRIMARY KEY,
+    description     TEXT NOT NULL DEFAULT '',
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    rollout_percent INT NOT NULL DEFAULT 100,
+    variants        JSONB NOT NULL DEFAULT '{}',
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 灰度分桶落库：记录某个 Turn 最终命中的变体
+CREATE TABLE flag_assignments (
+    id         TEXT PRIMARY KEY,
+    flag_key   TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    variant    TEXT NOT NULL,
+    turn_id    TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (flag_key, turn_id)
+);
+```
+
+#### 2.8.3 Java MCP 业务库（MySQL 8.4 `lumina_business`，5 张）
+
+权威定义见 [`services/mcp-business/src/main/resources/schema.sql`](../services/mcp-business/src/main/resources/schema.sql)，启动时幂等建表；Python 侧只通过 MCP 工具读写。
+
+| 表 | 作用 | 关键列与约束 |
+| --- | --- | --- |
+| `commitments` | 用户承诺与微行动履约 | `id`、`user_id`、`session_id`/`turn_id`、`title`、`action_text`、`due_at`、`status`、`version`（乐观锁） |
+| `consult_bookings` | 咨询预约 | `id`、`user_id`、`counselor_id`、`slot_time`、`topic`、`status`、`reason`、`version` |
+| `idempotency_records` | MCP 工具幂等 | 主键 `(scope, idem_key)` + `request_hash`、`response_json` |
+| `outbox_events` | Outbox 事务消息 | `id`、`aggregate_type`/`aggregate_id`、`event_type`、`payload_json`、`status`、`attempts`、`next_retry_at`、`published_at` |
+| `reconciliation_runs` | 对账执行记录 | `id`、`trigger_source`、`report_json`、`created_at` |
 
 ---
 
