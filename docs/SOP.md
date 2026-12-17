@@ -194,12 +194,12 @@ make lint && make typecheck && make test && make eval
 | # | 操作 | 命令 / 产出 |
 | --- | --- | --- |
 | 1 | 复制环境变量 | `cp .env.example .env`，填写 LLM_API_KEY、POSTGRES_PASSWORD、JWT_SECRET |
-| 2 | 拉起基础依赖 | `make init`（postgres + redis + 建表 + 建 pgvector 扩展） |
+| 2 | 拉起基础依赖 | `make init`（postgres + redis + 建表 + 建 pgvector 扩展）；必要时 `docker compose up -d --build mcp-business`（MySQL + RabbitMQ + Java MCP 服务） |
 | 3 | 校验连通性 | `curl localhost:8000/healthz` 返回 `{"status":"ok"}` |
 | 4 | 灌入演示数据 | `make db-seed` |
 | 5 | 构建知识库 | `make kb-ingest`（向量化 + 建 BM25 索引） |
 | 6 | 跑通评测 | `make eval`（首次会建立基线快照） |
-| 7 | 起前端 | `make miniapp` |
+| 7 | 起前端 | `make miniapp`（微信小程序）；`cd apps/miniapp && npm run build:h5` + 静态服务器预览 H5 手机模式 |
 
 ### 门禁
 - `/healthz` 返回 ok
@@ -634,6 +634,8 @@ bash ops/scripts/rollback.sh production   # 回到上一个镜像 tag
 - [ ] 数据库迁移已在 staging 验证，且**向后兼容**（旧版本代码能跑）
 - [ ] 健康检查通过 `/healthz`
 - [ ] 冒烟脚本通过（登录、对话、危机词检测）
+- [ ] 若涉及 Java 业务服务：`mcp-business` 镜像构建通过（含 `StateMachineTest`）且 `GET :8090/healthz` 正常
+- [ ] 若涉及 MySQL：`schema.sql` 变更向后兼容并已在 staging 验证
 - [ ] 监控面板已打开（延迟/错误率/成本/点踩率）
 - [ ] 回滚方案已就绪并演练过
 - [ ] CHANGELOG 已更新
@@ -723,6 +725,8 @@ python -m app.eval.badcase list --priority P0 --status open
 ```bash
 make help                      # 全部命令
 make init                      # 首次初始化
+docker compose up -d --build mcp-business  # 起 Java MCP 业务服务（含 MySQL/RabbitMQ）
+cd apps/miniapp && npm run build:h5        # 构建 H5 手机模式
 make dev-api                   # 本地起服务
 make kb-ingest                 # 重建知识库索引
 make eval                      # 离线评测

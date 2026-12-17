@@ -1,7 +1,7 @@
 # 07 · FAQ 与故障速查
 
 > 目的：把重复出现的问题固化成答案，把排查动作固化成命令。
-> 最后更新：2026-10-20
+> 最后更新：2026-12-17
 
 ## 一、环境搭建
 
@@ -10,14 +10,17 @@
 ```bash
 cp .env.example .env        # 填 LLM_API_KEY 等敏感项
 make init                   # 起 postgres + redis，建表
+docker compose up -d --build mcp-business  # 起 MySQL/RabbitMQ/Java MCP 业务服务（可选）
 make kb-ingest              # 导入心理学知识库
 make dev-api                # 起 API
 ```
 
-小程序端：
+前端（小程序 + H5 共码）：
 
 ```bash
-cd apps/miniapp && npm install && npm run dev:weapp
+cd apps/miniapp && npm install
+npm run dev:weapp           # 微信小程序（开发者工具导入 apps/miniapp/dist）
+npm run build:h5            # H5 手机模式，产物 dist/，可用 python3 -m http.server 10086 -d dist 预览
 ```
 
 微信开发者工具导入 `apps/miniapp/dist`，在 `config/index.ts` 里配置 AppID。
@@ -86,6 +89,8 @@ print(result["trace"])   # 每个节点的耗时与用量
 ```
 
 `result["trace"]` 是排查「为什么慢/为什么贵」的第一入口。
+
+生产 Turn（`/v1/harness/*`）走 `app/harness` + `app/agents/coach_workflow.py`：先建 Workspace/Session，再提交 Turn；调试时查 `turn_events` / `turn_checkpoints`，或用 SSE 接口带 `Last-Event-ID` 重放。详见 `docs/PLATFORM_UPGRADE.md`。
 
 ## 三、检索
 

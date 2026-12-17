@@ -69,30 +69,26 @@ Lumina 是一个**面向普通人的积极心理学 AI 情绪教练**。它不�
 ## 架构
 
 ```
-小程序 (Taro 4)  ──HTTP/SSE──►  API (FastAPI)
-                                   │
-                             ChatService（用例编排）
-                                   │
-                    ┌──────────────▼──────────────┐
-                    │   LangGraph 状态图           │
-                    │                              │
-                    │  entry ─危机?─► crisis ─► END│
-                    │    │        （不调模型）      │
-                    │    ▼                         │
-                    │  retrieve → generate →       │
-                    │  guard → action → reflect    │
-                    └──┬────────────┬──────────────┘
-                       │            │
-              ┌────────▼───┐   ┌────▼─────────┐
-              │ 混合 RAG   │   │  模型网关     │
-              │ 向量+BM25  │   │ 缓存/熔断/降级│
-              │ →RRF→重排  │   │ 逐次计费      │
-              └────────┬───┘   └────┬─────────┘
-                       │            │
-                  ┌────▼────────────▼─────┐
-                  │  PostgreSQL + Redis    │
-                  │  +pgvector + ES        │
-                  └────────────────────────┘
+微信小程序 / H5 手机模式 (Taro 4)  ──HTTP/SSE──►  API (FastAPI · /v1/*)
+                                                      │
+        ┌──────────────┬──────────────────┬───────────┴───────────┐
+        ▼              ▼                  ▼                       ▼
+  Agent Harness   CoachWorkflow       效果工程                 模型网关
+  通用 Turn 运行时  业务工作流适配      标签 / 相似案例 /        路由 / 降级 /
+  状态机 · 事件日志  （复用 LangGraph   结构化评估 / 置信度      熔断 / 缓存 /
+  检查点 · 幂等     节点 + 案例检索    HITL / 灰度 / 分析 /     计量 / 成本归因
+  取消/重试/恢复    + 评估 + MCP 承诺） SFT 导出
+        │              │
+        │        混合 RAG（向量 + BM25 → RRF → 重排）
+        │              │
+        │              ▼
+        │         PostgreSQL 16 + pgvector / Redis 7 / Elasticsearch
+        │
+        └── MCP (JSON-RPC over HTTP) ──► Java MCP 业务服务 (Spring Boot 3.3)
+                                             承诺/预约状态机 · 幂等 · Outbox · 对账
+                                              │                    │
+                                           MySQL 8             RabbitMQ
+                                      (lumina_business)   (业务事件 / 审计队列)
 ```
 
 完整分层图、数据流时序图、依赖方向约束见
@@ -145,11 +141,12 @@ git clone https://github.com/dawnkeyan/perma.git
 cd perma
 
 cp .env.example .env      # 填入 LLM_API_KEY 等
-make init                 # 起 Postgres/Redis/ES，建表 + 建 HNSW 索引
+make init                 # 起 Postgres/Redis，建表 + 建 HNSW 索引
+docker compose up -d --build mcp-business  # 起 MySQL/RabbitMQ/Java MCP 业务服务（可选）
 make install              # 装 Python 依赖
 make kb-ingest            # 导入心理学知识库
 make dev-api              # 起 API
-make miniapp              # 另开终端起小程序
+make miniapp              # 另开终端起小程序（H5：cd apps/miniapp && npm run build:h5）
 ```
 
 `make help` 可以看到全部命令。

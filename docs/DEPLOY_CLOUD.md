@@ -511,6 +511,8 @@ curl -s http://127.0.0.1:9090/api/v1/query \
 - [ ] `smoke.sh production` 全部通过（含危机场景断言）
 - [ ] `https://<域名>/healthz` 返回 200
 - [ ] 小程序能正常对话
+- [ ] H5 手机模式（`npm run build:h5` 产物）能正常打开并对话
+- [ ] MySQL / RabbitMQ 密码已替换默认值，`mcp-business` 健康检查通过（如启用业务工具）
 - [ ] `.env` 里所有密码已替换默认值
 - [ ] `JWT_SECRET` 已是随机值
 - [ ] Redis 已设密码且 `REDIS_URL` 带凭证
