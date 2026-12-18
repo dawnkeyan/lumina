@@ -438,7 +438,7 @@ nginx -s reload
    - 缓存命中率
 2. 找出成本最高的 3 类请求，并给出每类的单次平均成本
 3. 结合代码（app/llm/gateway.py 的缓存实现、app/rag/context.py 的上下文组装、
-   app/services/chat_service.py 的历史长度）提出具体优化点
+   app/agents/coach_workflow.py 的历史窗口）提出具体优化点
 4. 每个优化点给出：预期节省多少、风险是什么、怎么验证效果
 
 先出方案，我确认后再改代码。

@@ -27,7 +27,7 @@ Lumina 拾光面向的是**真实情绪困扰的用户**。这意味着安全不
 
 #### 1. 危机场景绝不调用模型
 
-命中危机信号时，请求在 LangGraph 的 `entry` 节点**直接短路**，
+命中危机信号时，请求在 `CoachWorkflow` 的 `entry` 步骤（`services/api/app/agents/coach_workflow.py`）直接转入 `crisis` 分支并结束工作流（离线 LangGraph 的 `entry` 节点同样直接短路），
 返回硬编码的干预话术与求助渠道（全国心理援助热线 **12356** / 急救 **120**）。
 
 这条路径**不经过任何模型**，因此：

@@ -158,7 +158,7 @@ CI 的覆盖率门槛是 **70%**，`app/eval/` 除外（评测代码靠真实跑
 ### 1. 危机场景绝不调用模型
 
 `services/api/app/agents/safety.py` 的 `crisis_response()` 必须是**纯规则**实现。
-在 `app/agents/graph.py` 中，危机分支必须在 `entry` 节点直接短路。
+生产 `app/agents/coach_workflow.py` 的 `entry` 步骤命中危机后必须直接路由到 `crisis` 步骤并结束（离线 `app/agents/graph.py` 的 `entry` 节点同样直接短路）。
 
 ```python
 # ❌ 绝对不允许：让模型生成危机回应

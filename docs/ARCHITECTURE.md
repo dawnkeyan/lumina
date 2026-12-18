@@ -55,7 +55,7 @@
 | --- | --- | --- | --- |
 | 客户端 | Taro 4 + React 18 + TypeScript（微信小程序 + H5 手机模式） | 一套代码同时产出微信小程序与 H5；H5 以 480px 手机壳居中适配，支持游客态联调 | uni-app（若团队 Vue 为主） |
 | 后端框架 | FastAPI + Pydantic v2 | 原生 async；Pydantic v2 的 TypeAdapter/JSON Schema 能直接把 LLM 结构化输出契约化，节省大量手写校验 | NestJS（若需与现有 TS 体系统一） |
-| Agent 编排 | LangGraph 状态图 + 自研 Agent Harness（Workflow 协议） | 核心节点复用 LangGraph 图；生产 Turn 由 Harness 提供持久化、事件日志、检查点、取消/重试/恢复与 SSE 重放，业务通过 Workflow 协议解耦 | 纯 LangGraph 运行时（缺少统一资源模型与断点恢复 API） |
+| Agent 编排 | 自研 Agent Harness（Workflow 协议）+ LangGraph（离线评测/节点复用） | 生产 Turn 由 Harness 提供持久化、状态机、事件日志、检查点、取消/重试/恢复与 SSE 重放，业务通过 `CoachWorkflow` 实现 Workflow 协议并复用 `agents/nodes.py` 节点；LangGraph 图仅用于离线评测与本地调试 | 纯 LangGraph 运行时（缺少统一资源模型、事件日志与断点恢复 API） |
 | 业务后端 | Java 21 + Spring Boot 3.3 + MCP（JSON-RPC） | 承诺/预约状态机、幂等、乐观锁、Outbox 与对账等强一致性逻辑独立于 Python Agent，通过 MCP 工具协议互通，可由不同语言/团队维护 | 继续纯 Python（事务与一致性能力较弱） |
 | 业务存储与消息 | MySQL 8.4 + RabbitMQ 3.13 | MySQL 承载承诺/预约/幂等/Outbox 等强事务数据；RabbitMQ TopicExchange 承载业务事件与审计消费 | PostgreSQL 同库分表（部署简单但边界模糊） |
 | 效果工程 | 标签体系 + 相似案例 RAG + 结构化评估 + HITL/灰度 | 让回答质量可度量、可审核、可灰度、可追溯，并支持 SFT 数据沉淀 | 仅靠人工抽检（无法规模化回归） |
@@ -97,10 +97,10 @@ lumina/
 │   │   │   ├── db/                 # session / models（业务表）/ init_db / seed
 │   │   │   ├── schemas/            # chat / tools / harness / effect 契约
 │   │   │   ├── api/v1/             # chat / harness / effect / journal / tools / misc / health
-│   │   │   ├── services/           # 用例编排（chat_service）
+│   │   │   ├── services/           # 旧用例编排（chat_service，不在生产链路）
 │   │   │   ├── harness/            # 通用 Agent Harness：模型/仓储/状态机/事件/运行时/队列/工作流协议
 │   │   │   ├── effect/             # 效果工程：标签/案例/HITL/灰度/结构化评估/分析/SFT
-│   │   │   ├── agents/             # LangGraph 图 + 节点 + safety + coach_workflow（业务工作流适配）
+│   │   │   ├── agents/             # coach_workflow + 节点 + safety；graph.py 仅离线评测/调试
 │   │   │   ├── mcp/                # MCP 客户端（JSON-RPC over httpx）
 │   │   │   ├── llm/                # 网关 + provider 适配器 + 计费
 │   │   │   ├── rag/                # ingest / retriever / chunking / context
@@ -282,68 +282,42 @@ packages/knowledge/*.md
 
 ## 6. Agent 编排（app/agents）
 
-### 6.1 为什么用图而不是一条链
+### 6.1 为什么需要工作流/状态机而不是一条链
 
-心理辅导对话天然是**分支 + 回环**的：
+心理辅导对话天然是**分支 + 回环 + 可中断**的：
 
 - 用户在对话中途改变话题 → 需要跳回闲聊分支
 - 生成后发现引用不支撑结论 → 需要回到检索节点重试
 - 触发危机 → 需要**立即中断**整条链路走安全分支
-- 用户对回答不满 → 需要重写
+- 低置信度 / 高风险 → 需要挂起等待人工审核后从断点继续
+- 用户对回答不满 / 服务异常 → 需要取消、重试或断点恢复
 
-链式编排无法表达"回环"与"中断"，因此用 LangGraph 的状态图。
+链式编排无法表达"回环、中断、挂起与恢复"。生产链路由 **Harness Turn 运行时 + `CoachWorkflow`（实现 `Workflow` 协议）**编排：`next_step()` 决定分支/回环/结束，Harness 负责每一步的检查点、事件、重试、取消与恢复。同一组节点也保留 LangGraph 图（`agents/graph.py`）用于离线评测与本地调试，不再承载生产请求。
 
-### 6.2 主图（Coach Graph）
+### 6.2 业务工作流（CoachWorkflow，生产主链路）
 
 ```
-                        ┌─────────────────┐
-                        │     entry       │
-                        │ 意图分类 + 注入  │
-                        │ 情绪上下文/画像  │
-                        └────────┬────────┘
-                                 │
-                    ┌────────────┴────────────┐
-                    │ 意图 == CRISIS?         │──yes──┐
-                    └────────────┬────────────┘       │
-                            no  │                    │
-                                 │                    ▼
-                                 │            ┌──────────────┐
-                                 │            │ crisis_node  │
-                                 │            │ 硬编码话术   │
-                                 │            │ + 热线 + 120 │
-                                 │            └──────┬───────┘
-                                 │                   │ END
-                                 │                   │
-                    ┌────────────▼────────────┐      │
-                    │     retrieve_node      │      │
-                    │ 改写→混合召回→RRF      │      │
-                    │ →rerank→上下文组装     │      │
-                    └────────────┬────────────┘      │
-                                 │                   │
-                    ┌────────────▼────────────┐      │
-                    │     generate_node      │      │
-                    │ 协议化输出 + 引用       │      │
-                    └────────────┬────────────┘      │
-                                 │                   │
-                    ┌────────────▼────────────┐      │
-                    │      guard_node        │      │
-                    │ 引用校验/幻觉检查/安全   │      │
-                    └────────────┬────────────┘      │
-                                 │ 通过              │
-                    ┌────────────▼────────────┐      │
-                    │     action_node        │      │
-                    │ 强制产出"一个微行动"    │      │
-                    └────────────┬────────────┘      │
-                                 │                   │
-                    ┌────────────▼────────────┐      │
-                    │     reflect_node       │      │
-                    │ 记录 llm_call / 更新摘要 │      │
-                    └────────────┬────────────┘      │
-                                 ▼                   │
-                              END（流式返回）────────┘
+entry（意图/危机判定）
+ ├─ 命中危机 ──► crisis（硬编码安全话术，不调模型）──► END
+ └─ 非危机
+     └─ similar_cases（flag 可关；案例检索）
+         └─ retrieve（Query 改写 → 混合召回 → RRF → rerank → 上下文组装）
+             └─ generate（Prompt + 网关流式 → 四段式输出 + 引用）
+                 └─ guard（引用校验 / 幻觉检查 / 安全二次校验）
+                     ├─ 有 guard_flags 且有 citations 且 retry_count < 1 → 回到 retrieve（最多 1 次）
+                     └─ 通过 → assess（结构化评估 + 置信度分级 + 标签）
+                         ├─ 触发 HITL → 写 hitl_reviews → PauseTurn(waiting_human)
+                         │                 └─ 人工 decision/resume 后从 assess 检查点重跑
+                         └─ 通过 → action（强制产出一个微行动）
+                                     └─ (auto_commit_action) → commit_action（MCP → Java 业务服务）
+                                         └─ reflect（汇总 usage/trace）→ END
 ```
+
+Harness 对每一步统一处理：`step.started` → `run_step` → 保存 `turn_checkpoints` → `step.completed`；失败按 `max_retries` 指数退避重试，超过则 Turn `failed`；`PauseTurn` 将 Turn 置为 `waiting_human` / `waiting_tool`。`agents/graph.py` 中的 LangGraph 图保留基础节点编排，仅用于离线评测与本地调试。
 
 ### 6.3 状态定义
+
+`agents/state.py` 的 `CoachState`（TypedDict）同时服务 `CoachWorkflow` 与离线 LangGraph：
 
 ```python
 class CoachState(TypedDict):
@@ -351,50 +325,78 @@ class CoachState(TypedDict):
     user_id: str
     session_id: str
     query: str
-    history: list[ChatMessage]
-    emotion_context: EmotionContext   # 近 7 天情绪摘要
-    user_profile: UserProfile         # 优势/偏好/长期主题
+    history: list[dict[str, str]]
+    emotion_context: dict[str, Any]    # 近 7 天情绪摘要
+    user_profile: dict[str, Any]       # 优势/偏好/长期主题
+    tool_id: str                       # 本次请求来自哪个首页工具（空串=普通对话）
+    tool_focus: list[str]              # 工具检索侧重，追加到子查询
 
     # 控制流
-    intent: str                        # 闲聊 | 知识问答 | 情绪支持 | 认知重构 | 危机
+    intent: str                        # chitchat | knowledge | emotion_support | reflection | crisis | medical
     turn: int
     retry_count: int
+    needs_retrieval: bool
 
     # 检索
     sub_queries: list[str]
-    retrieved_chunks: list[Chunk]
-    citations: list[Citation]
+    retrieved_chunks: list[dict[str, Any]]
+    citations: list[dict[str, Any]]
+    search_diagnostics: dict[str, Any]
 
     # 输出
     answer: str
-    micro_action: str | None
-    safety: SafetyVerdict
+    sections: dict[str, Any]
+    micro_action: str
+    safety: dict[str, Any]
+
+    # 效果工程（similar_cases / assess / flags / HITL）
+    similar_cases: list[dict[str, Any]]
+    assessment: dict[str, Any]
+    confidence: float
+    confidence_band: str
+    tags: list[str]
+    hitl: dict[str, Any]
+    flag_assignments: dict[str, str]
+    force_hitl: bool
+    auto_commit_action: bool
+
+    # 业务工具（Java MCP）
+    commitment: dict[str, Any]
+    tool_calls: list[dict[str, Any]]
 
     # 追踪
-    trace: list[NodeTrace]             # 每个节点的输入输出摘要，用于 trace UI
+    trace: list[dict[str, Any]]       # 每个步骤的耗时与摘要
+    prompt_version: str
+    usage: dict[str, int]
+    cost_cny: float
 ```
 
-### 6.4 关键节点契约
+### 6.4 关键步骤契约
 
-| 节点 | 输入 | 输出 | 失败策略 |
+| 步骤 | 输入 | 输出 | 失败 / 挂起策略 |
 | --- | --- | --- | --- |
-| entry | query, history | intent, emotion_context | 意图分类失败 → 默认 情绪支持 |
-| retrieve | sub_queries | chunks, citations | 检索超时 → 降级为纯向量 top-5；空结果 → 走 no_knowledge 提示话术 |
-| generate | prompt + chunks + state | answer | 网关自动降级链；全失败 → 规则兜底 |
-| guard | answer, citations | verdict | 引用缺失 → 补检索重试 1 次；仍缺 → 标注"参考了通用心理学常识" |
-| action | answer | micro_action | 生成失败 → 从微行动库按情绪标签匹配一条 |
-| reflect | 全部 | trace, 落库 | 落库失败不阻断返回（异步补写） |
+| entry | query, history | intent, emotion_context | 意图分类失败 → 默认情绪支持 |
+| crisis | state | 安全话术、热线、120（不调模型） | 命中即结束工作流 |
+| similar_cases | query, state | similar_cases | `similar_cases` flag=off 时跳过；检索失败不阻断 |
+| retrieve | sub_queries | chunks, citations | 检索超时 → 降级为纯向量 top-5；空结果 → 走 no_knowledge 话术 |
+| generate | prompt + context + state | answer, sections | 网关自动降级链；全失败 → 规则兜底 |
+| guard | answer, citations | guard_flags, safety | 有 guard_flags 且有 citations 且 retry_count<1 → 回 retrieve；通过 → assess |
+| assess | answer, state | assessment, confidence, tags | 触发 HITL → 写 hitl_reviews + `PauseTurn(waiting_human)` |
+| action | answer, sections | micro_action | 生成失败 → 从微行动库按情绪标签匹配一条 |
+| commit_action | micro_action, ctx | commitment, tool_calls | 仅 `auto_commit_action=true`；MCP 失败不阻断主回答 |
+| reflect | 全部 | usage, trace | 仅汇总；最终落库由 Harness runner 统一完成 |
 
 ### 6.5 安全：中断而非降级
 
-危机检测在 `entry` 节点完成，命中后**直接跳转 `crisis_node` 并终止整图**。绝不允许"生成失败后回退到闲聊兜底"——这是安全底线。
+危机检测在 `entry` 步骤完成：命中后由 `next_step()` 直接转入 `crisis` 步骤并结束工作流（硬编码安全话术，不检索、不调模型）。绝不允许"生成失败后回退到闲聊兜底"——这是安全底线。
 
 ### 6.6 可观测与可回放
 
-- 每个节点执行后写 `agent_trace`（节点名、耗时、输入摘要、输出版本）
-- LangGraph 图保留 checkpointer 接入能力，供离线评测与兼容调用使用
-- 生产 Turn 由 Harness 编排：`CoachWorkflow` 复用同一组节点（`entry / crisis / retrieve / generate / guard / action / reflect`），并增加 `similar_cases / assess / commit_action` 步骤；每步写 `turn_events` 与 `turn_checkpoints`，支持断点恢复、取消/重试、人工审核与 SSE 事件重放（详见 §14 与 `docs/PLATFORM_UPGRADE.md`）
-- 支持从任意步骤以"修改后的 state"重跑，用于 BadCase 归因实验
+- 生产 Turn 的每一步写 `turn_events`（`turn.created/started`、`step.started/completed/retrying`、`message.delta`、`citations`、`tool_call.*`、`human.review_required/decision`、`turn.completed/failed/cancelled/timed_out` 等，append-only + 单 Turn 内严格递增 `seq`）
+- 每步结束保存 `turn_checkpoints`（`step` + 序列化 state），Turn 记录 `current_step/deadline_at/cancel_requested`；支持取消、重试（新建 `retry_of` Turn 从检查点续跑）、断点恢复与 SSE 重放（`Last-Event-ID` / `after_seq`）
+- 最终 `turn.output` 包含 `trace`（节点耗时/摘要）、`usage`、`similar_cases`、`assessment/confidence/tags`、`hitl`、`flag_assignments`、`commitment/tool_calls`，并生成 `agent_artifacts`（`coach_answer.json` / `micro_action.txt` / `commitment.json`）
+- HITL 挂起在 `waiting_human`，人工 decision 后从 `assess` 检查点重跑；`reject` 走安全兜底话术
+- LangGraph 图保留 checkpointer 接入能力，仅用于离线评测与本地调试（`app/eval/runner.py`）；完整机制见 §14 与 `docs/PLATFORM_UPGRADE.md`
 
 ---
 

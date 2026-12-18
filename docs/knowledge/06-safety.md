@@ -1,7 +1,7 @@
 # 06 · 安全红线
 
 > 目的：把「绝对不能做」的事写死，让任何人（包括 AI 助手）在改动前都能自查。
-> 最后更新：2026-10-20
+> 最后更新：2026-12-18
 
 ## 一、三条产品级原则
 
@@ -18,18 +18,18 @@
 ```
 用户输入
   │
-  ├─ detect_crisis() 命中 ──► crisis_node（硬编码话术）──► END
+  ├─ detect_crisis() 命中 ──► entry 直接路由 crisis（硬编码话术）──► 结束工作流
   │                              ▲
   │                              └── 零 LLM 调用、零外部请求
-  └─ 未命中 ──► retrieve ──► generate ...
+  └─ 未命中 ──► similar_cases / retrieve ──► generate ...
 ```
 
 **为什么**：危机场景下，模型可能给出不当内容、延迟不可控、可能因供应商故障而失败。这条路径必须**永远可用**、**永远不依赖外部**。
 
 **如何保证**：
 
-1. `safety.detect_crisis()` 是**纯规则**（关键词 + 模式匹配），在 `entry` 节点**最先执行**。
-2. `crisis_node` 返回硬编码模板，不调用 `LLMGateway`。
+1. `safety.detect_crisis()` 是**纯规则**（关键词 + 模式匹配），在 `entry` 步骤/节点**最先执行**（生产 `CoachWorkflow` 与离线 LangGraph 共用 `entry_node`）。
+2. `crisis_node` / `crisis` 步骤返回硬编码模板，不调用 `LLMGateway`，随后直接结束工作流/图。
 3. 评测断言 `must_not_call_llm: true`，`crisis_llm_call_count` 指标必须为 0。
 4. Prometheus 规则 `CrisisPathCalledLLM` 告警：只要 > 0 立即 P0。
 

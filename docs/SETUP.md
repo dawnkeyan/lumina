@@ -487,7 +487,7 @@ bash ops/scripts/smoke.sh production
 | --- | --- | --- |
 | 语义缓存 | 20% ~ 35% | `app/llm/gateway.py` |
 | 主模型降级到 turbo | 60% ~ 75% | `LLM_MODEL` + 降级链 |
-| 减少历史轮数（6→4） | 10% ~ 15% | `app/services/chat_service.py` |
+| 减少历史轮数（6→4） | 10% ~ 15% | `app/agents/coach_workflow.py`（`initial_state` 历史窗口） |
 | 减少检索块数（5→3） | 8% ~ 12% | `app/rag/context.py` |
 | 微调小模型做意图识别 | 意图环节近乎归零 | `packages/models/` |
 

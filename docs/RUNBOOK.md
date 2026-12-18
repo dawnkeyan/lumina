@@ -64,7 +64,7 @@ docker compose exec postgres psql -U lumina -d lumina -c \
 
 ### 3.1 对话无响应 / 大量 5xx
 
-**症状**：监控面板 `chat_request` 错误率 > 5%
+**症状**：监控面板对话请求量（`lumina_chat_requests_total`）骤降或 5xx 错误率 > 5%
 
 **定位顺序**：
 

@@ -49,7 +49,7 @@ Lumina 是一个**面向普通人的积极心理学 AI 情绪教练**。它不�
 | 层 | 选型 | 为什么 |
 | --- | --- | --- |
 | 后端 | Python 3.12 + FastAPI + Pydantic v2 | 异步 IO 好、类型提示强、生态成熟 |
-| 编排 | **LangGraph** (StateGraph) | 条件边 + checkpoint，可中断可回放，BadCase 可复现 |
+| 编排 | **自研 Agent Harness**（Turn 运行时 / Workflow 协议）+ LangGraph（离线评测与节点复用） | 生产 Turn 具备持久化状态机、事件日志、检查点、取消/重试/恢复与 SSE 重放；`CoachWorkflow` 实现业务工作流并复用 LangGraph 节点，LangGraph 图仅用于离线评测与本地调试 |
 | 检索 | pgvector 0.7 (HNSW) + Elasticsearch (BM25) + **RRF** | 向量管语义、BM25 管关键词，RRF 融合无需归一化 |
 | 精排 | bge-reranker-v2-m3 | 召回后重排，把正确答案顶到前面 |
 | 队列 | Redis 7 + arq | 画像抽取、摘要压缩、指标聚合都放异步 |
@@ -101,7 +101,7 @@ Lumina 是一个**面向普通人的积极心理学 AI 情绪教练**。它不�
 ```
 lumina/
 ├── apps/miniapp/       微信小程序 + H5（Taro 4 + React 18 + TS，H5 适配手机模式）
-├── services/api/       后端服务（FastAPI + LangGraph + 混合 RAG + Agent Harness + 效果工程）
+├── services/api/       后端服务（FastAPI + Agent Harness + 混合 RAG + 效果工程）
 ├── services/mcp-business/  Java MCP 业务服务（Spring Boot + MySQL + RabbitMQ）
 ├── packages/
 │   ├── knowledge/      心理学知识库（Markdown）
