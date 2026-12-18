@@ -92,7 +92,7 @@ score = sum(1.0 / (k + rank) for rank in ranks)
 
 | 类别 | 规范 | 例 |
 | --- | --- | --- |
-| 模块/文件 | `snake_case` | `retriever.py`、`chat_service.py` |
+| 模块/文件 | `snake_case` | `retriever.py`、`coach_workflow.py` |
 | 类 | `PascalCase` | `HybridRetriever`、`LLMGateway` |
 | 函数/变量 | `snake_case` | `build_emotion_context()` |
 | 常量 | `UPPER_SNAKE` | `MAX_GUARD_RETRY` |

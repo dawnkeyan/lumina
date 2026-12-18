@@ -158,7 +158,7 @@ for metric, spec in baseline.items():
 | 检索空结果率 | Prometheus | > 10% |
 | 危机路径调用 LLM 次数 | Prometheus | **> 0 立即 P0** |
 | 医疗越界率 | 规则统计 | > 2% |
-| 引用缺失率 | `chat_messages.citations` | > 15% |
+| 引用缺失率 | `agent_messages.citations`（生产；旧表 `chat_messages` 同名字段） | > 15% |
 | 微行动执行率（北极星） | 埋点 | 环比下降 > 20% |
 
 详细告警规则见 `ops/prometheus/alerts.yml`，处置流程见 `docs/RUNBOOK.md`。

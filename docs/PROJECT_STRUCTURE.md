@@ -11,7 +11,7 @@
 Lumina 拾光是一个**积极心理学 AI 情绪教练**微信小程序。服务端采用**模块化单体**架构：
 单体部署（省资源、易运维），但内部按职责分层（可演进到微服务）。
 
-**技术栈一句话**：FastAPI + LangGraph（核心节点）+ 自研 Agent Harness（Turn 运行时）+ 混合 RAG（pgvector + BM25 + RRF）+ Redis/arq + Java MCP 业务服务（Spring Boot + MySQL + RabbitMQ）+ OpenTelemetry；
+**技术栈一句话**：FastAPI + 自研 Agent Harness（Turn 运行时 / Workflow 协议）+ LangGraph（离线评测与节点复用）+ 混合 RAG（pgvector + BM25 + RRF）+ Redis/arq + Java MCP 业务服务（Spring Boot + MySQL + RabbitMQ）+ OpenTelemetry；
 客户端为 Taro 微信小程序 + H5 手机模式；模型侧走「云端 API 为主 + 本地微调模型自部署」的混合供给。
 
 **仓库规模**：约 300 个文件（不含依赖与构建产物）。
@@ -45,13 +45,13 @@ Lumina 拾光是一个**积极心理学 AI 情绪教练**微信小程序。服�
 │               ToolCall/Artifact · 状态机 · 事件日志 · 检查点 ·       │
 │               幂等 · 取消/重试/恢复 · 人工审核 · SSE 重放            │
 │  app/effect   标签体系 · 相似案例 · 结构化评估/置信度 · HITL · 灰度  │
-│  app/services/chat_service.py     兼容用例编排（LangGraph）          │
+│  app/services/chat_service.py     旧用例编排（不在生产链路）          │
 │  app/agents/coach_workflow.py     CoachWorkflow（业务工作流适配）     │
 └───────────────────────────────┬──────────────────────────────────────┘
 ┌───────────────────────────────▼──────────────────────────────────────┐
 │  核心节点与能力层                                                    │
-│  app/agents  LangGraph 图 + 节点(entry/retrieve/generate/guard/action│
-│              /reflect) + safety.py 安全护栏 + coach_workflow.py      │
+│  app/agents  CoachWorkflow + 节点(entry/retrieve/generate/guard/     │
+│              action/assess/reflect) + safety.py；graph.py 仅离线评测 │
 │  ┌──────────────┬──────────────────┬──────────────────────────────┐ │
 │  │ 检索层 rag/  │ 模型层 llm/      │ 提示层 prompts/              │ │
 │  │ chunking     │ gateway          │ registry（读 packages/prompts）│ │
@@ -221,8 +221,8 @@ lumina/
 │   │   │   │   ├── harness.py     #   Harness 契约（Turn/Message/Artifact/事件）
 │   │   │   │   ├── effect.py      #   效果工程契约（评估/HITL/灰度）
 │   │   │   │   └── __init__.py
-│   │   │   ├── services/          # 用例编排层（兼容）
-│   │   │   │   └── chat_service.py #   ChatService：取上下文→跑 LangGraph→落库（兼容/离线评测）
+│   │   │   ├── services/          # 旧用例编排层（不在生产链路）
+│   │   │   │   └── chat_service.py #   ChatService：取上下文→跑 LangGraph→落库（保留，仅本地实验/历史对照）
 │   │   │   ├── harness/           # 通用 Agent Harness（与业务无关的 Turn 运行时）
 │   │   │   │   ├── models.py      #   Workspace/Session/Turn/Message/ToolCall/Artifact/事件/检查点 ORM
 │   │   │   │   ├── repository.py  #   资源与事件/检查点读写
@@ -243,7 +243,7 @@ lumina/
 │   │   │   │   ├── seed.py        #   案例/标签种子数据
 │   │   │   │   └── models.py      #   效果工程 ORM（similar_cases/hitl_reviews/feature_flags/flag_assignments）
 │   │   │   ├── agents/            # 业务 Agent 层
-│   │   │   │   ├── graph.py       #   LangGraph 图（离线评测与兼容调用）
+│   │   │   │   ├── graph.py       #   LangGraph 图（离线评测与本地调试）
 │   │   │   │   ├── nodes.py       #   节点实现（entry/retrieve/generate/guard/action/reflect）
 │   │   │   │   ├── coach_workflow.py # CoachWorkflow：复用节点 + 案例/评估/HITL/MCP 承诺
 │   │   │   │   ├── state.py       #   状态定义（TypedDict）+ 意图枚举
@@ -363,49 +363,74 @@ lumina/
 
 ### 4.1 一次对话的完整链路
 
+生产主链路已统一到 **Agent Harness Turn**：小程序/H5 目前走 `/v1/chat/*` 兼容入口，底层同样创建 Harness Turn 执行 `CoachWorkflow`；`/v1/harness/*` 则暴露完整的 Workspace / Session / Turn / 事件 / 人工审核能力。
+
 ```
-小程序            API              ChatService        LangGraph           检索/模型        DB
-  │                │                    │                 │                  │            │
-  │ POST /chat     │                    │                 │                  │            │
-  │───────────────►│                    │                 │                  │            │
-  │                │── 取历史(6) ────────────────────────────────────────────────────────►│
-  │                │◄───────────────────── 消息列表 ──────────────────────────────────────│
-  │                │── 取情绪上下文/画像 ────────────────────────────────────────────────►│
-  │                │                    │                 │                  │            │
-  │                │── make_initial_state ─►│            │                  │            │
-  │                │                    │── ainvoke ───►│                  │            │
-  │                │                    │                 │                  │            │
-  │                │                    │            [entry 节点]            │            │
-  │                │                    │                 │                  │            │
-  │                │                    │            危机？──是──►[crisis]    │            │
-  │                │                    │                 │       硬编码话术 │            │
-  │                │                    │                 │       (不调模型) │            │
-  │                │                    │            否 │                  │            │
-  │                │                    │            [retrieve]               │            │
-  │                │                    │                 │──向量检索───────►│            │
-  │                │                    │                 │──BM25 检索──────►│            │
-  │                │                    │                 │◄──RRF 融合──────│            │
-  │                │                    │                 │──rerank───────►│            │
-  │                │                    │            [generate]               │            │
-  │                │                    │                 │──调模型───────►│            │
-  │                │                    │            [guard] 输出校验          │            │
-  │                │                    │                 │ (诊断/泄露)     │            │
-  │                │                    │            [action] 微行动落地        │            │
-  │                │                    │            [reflect] 反思           │            │
-  │                │                    │                 │                  │            │
-  │                │◄──── 落库(失败不阻断) ────────────────────────────────────────────────│
-  │◄── 四段式响应 + 引用 + 微行动卡片                                    │            │
+小程序 / H5        API v1                      Harness Runner           CoachWorkflow            检索/LLM/效果/MCP      PostgreSQL / Redis
+     │                │                              │                        │                        │                        │
+     │ POST /chat/stream 或 /harness/sessions/{sid}/turns (mode=sync|async|stream)
+     │───────────────►│                              │                        │                        │                        │
+     │                │─ 幂等查重(Idempotency-Key)；建 Turn(pending)+user message ────────────────────────────────────────────────►│
+     │                │  写 events: turn.created / message.user
+     │                │─ async: LPUSH lumina:harness:turns ────────────────────────────────────────────────────────────────────────►│ Redis
+     │                │  sync: 直接 execute；stream: 后台 execute + SSE 尾随 turn_events
+     │                │─────────────────────────────►│                        │                        │                        │
+     │                │                              │─ _claim: SELECT ... FOR UPDATE；pending→running（resume: 可恢复态→running）►│
+     │                │                              │  emit turn.started / turn.resumed
+     │                │                              │─ 取最新 checkpoint ────────────────────────────────────────────────────────►│
+     │                │                              │◄─ 有：恢复 state+step；无：workflow.initial_state() ──────────────────────│
+     │                │                              │   初始 state：历史 6 轮 / 情绪上下文 / 画像 / flag_assignments
+     │                │                              │                        │                        │                        │
+     │                │                              │  while step != None:
+     │                │                              │   ├─ 检查 cancel_requested / deadline（超时 → timed_out）
+     │                │                              │   ├─ emit step.started
+     │                │                              │   ├─ run_step(step,state) ─────►│                        │                        │
+     │                │                              │   │                            │── 检索/模型/效果/MCP ─►│                        │
+     │                │                              │   │                            │◄── 更新 state ─────────│                        │
+     │                │                              │   ├─ 写 checkpoint(next_step,state)、更新 current_step ────────────────────►│
+     │                │                              │   ├─ emit step.completed（retrieve 后另发 citations）
+     │                │                              │   └─ step = workflow.next_step(step,state)
+     │                │                              │                        │                        │                        │
+     │                │                              │─ build_output(state) ─►│                        │                        │
+     │                │                              │  同一事务：turn(succeeded,output)+assistant message+artifacts
+     │                │                              │  + events(message.completed,turn.completed)+session.turn_count++ ────────►│
+     │                │◄─ 终态 / output ──────────────│                        │                        │                        │
+     │◄─ SSE：turn_events 按 seq 尾随（Last-Event-ID 可重放）；旧协议翻译为 meta/delta/citation/action/done/error
 ```
 
-**三个设计要点**：
+**`CoachWorkflow` 步骤流转**（`services/api/app/agents/coach_workflow.py`）：
 
-1. **危机在 `entry` 就短路**——不进入检索、不调用模型。零延迟、零成本、100% 可预期。
-2. **落库失败不阻断响应**——用户要的是答案，不是数据库状态。数据丢了可以补，用户体验断了就是事故。
-3. **守卫失败只回环一次**（`MAX_GUARD_RETRY = 1`）——避免无限重试打爆模型配额。
+```
+entry（意图/危机判定）
+ ├─ 命中危机 ──► crisis（硬编码安全话术，不调模型）──► 结束
+ └─ 非危机
+     ├─ similar_cases    flag `similar_cases` != off；案例库检索（可关闭跳过）
+     ├─ retrieve         向量 + BM25 → RRF → rerank；完成后 emit citations
+     ├─ generate         PromptRegistry 渲染 → 网关流式；token 写 message.delta；解析四段式
+     ├─ guard            引用编号 / 医疗诊断越界 / 系统提示泄露
+     │                   └─ 有 guard_flags 且有 citations 且 retry_count < 1 → 回到 retrieve 重试一次
+     ├─ assess           结构化评估 + 置信度/标签；触发人工审核 → 写 hitl_reviews + PauseTurn(waiting_human)
+     ├─ action           微行动落地（缺失时按情绪标签兜底）
+     ├─ commit_action    仅 auto_commit_action=true：MCP 调 Java create_commitment（幂等键 `{turn_id}:commit_action`）
+     │                   └─ 失败不阻断主回答：agent_tool_calls 记 failed，回答仍正常完成
+     └─ reflect          汇总 usage / trace ──► 结束
+```
 
-**平台升级后的生产主链路**（`/v1/harness/*`，`/v1/chat/*` 兼容入口共用）：
+**关键旁路**：
 
-`CoachWorkflow` 在 Harness Turn 中复用上述节点，并增加 `similar_cases`（案例检索）→ `assess`（结构化评估/置信度）→ `commit_action`（可选，经 MCP 调 Java 服务）步骤；每一步写 `turn_events` 与 `turn_checkpoints`，支持取消、重试、断点恢复、HITL 挂起与 SSE 重放。`ChatService + LangGraph` 仍保留用于离线评测与兼容调用。
+1. **流式**：`generate` 的流式 token 即时写入 `message.delta` 事件；`/v1/chat/stream` 尾随事件并剥离四段式标签，翻译成旧 SSE 协议；`/v1/harness/turns/{id}/stream` 直接输出带 `id: <seq>` 的原生事件，支持 `Last-Event-ID` / `after_seq` 断线续传。
+2. **人工审核（HITL）**：触发条件包括 `force_hitl`、风险 high/critical、存在 guard_flags，以及 `hitl_gate` 开启时的低置信度或评估要求复核；Turn 挂起为 `waiting_human` 并 emit `human.review_required`。人工调用 `POST /v1/harness/turns/{id}/human-decision`（或 `POST /v1/effect/hitl/reviews/{review_id}/resolve`）后 append `human.decision` 并 resume，从 `assess` 检查点重跑：approve 继续后续步骤，reject 走安全兜底话术。
+3. **取消 / 超时 / 重试**：`POST /turns/{id}/cancel` 置 `cancel_requested` 并取消本地任务 → `cancelled`；超过 `deadline_at` → `timed_out`；`POST /turns/{id}/retry` 新建 Turn（`retry_of`）并复制最新 checkpoint 从断点续跑；`resume` 则在原 Turn 上从 `failed/cancelled/timed_out/waiting_human/waiting_tool` 恢复。
+4. **异步队列**：`mode=async` 经 Redis list `lumina:harness:turns` 分发（`TurnDispatcher` BRPOP + 并发信号量）；Redis 不可用时回退为进程内 `asyncio.create_task`。
+
+**四个设计要点**：
+
+1. **危机在 `entry` 就短路**——进入 `crisis` 步骤直接给硬编码话术，不检索、不调用模型。
+2. **每一步都有检查点与事件**——`turn_checkpoints` 保存 state + next_step，`turn_events` append-only；断点恢复、重试、HITL 与 SSE 重放都基于这两张表。
+3. **外部业务失败不阻断主回答**——`commit_action` 调 Java MCP 失败只把 ToolCall 记为 failed，回答照常返回。
+4. **守卫失败只回环一次**（`MAX_GUARD_RETRY = 1`）——避免无限重试打爆模型配额。
+
+> `ChatService + LangGraph` 已不在生产请求链路上，仅保留给离线评测（`app/eval/runner.py` 调用 `get_graph()`）等场景。
 
 ### 4.2 知识库导入链路
 

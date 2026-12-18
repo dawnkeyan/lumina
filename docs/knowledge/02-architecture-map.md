@@ -1,7 +1,7 @@
 ># 02 · 架构地图
 
 > 目的：给出一张「文件级」的地图，改代码前先知道自己站在哪。
-> 最后更新：2026-12-17
+> 最后更新：2026-12-18
 
 ## 一、仓库全景
 
@@ -13,12 +13,12 @@ lumina/
 │   │   ├── db/            # 数据访问与会话（业务表 ORM + init_db/seed）
 │   │   ├── llm/           # 模型网关、供应商适配、计费
 │   │   ├── rag/           # 分块、检索、上下文组装
-│   │   ├── agents/        # LangGraph 图与节点 + safety + coach_workflow（业务工作流适配）
+│   │   ├── agents/        # coach_workflow + 节点 + safety；graph.py 仅离线评测/调试
 │   │   ├── harness/       # 通用 Agent Harness：模型/仓储/状态机/事件/运行时/队列/工作流协议
 │   │   ├── effect/        # 效果工程：标签/案例/结构化评估/置信度/HITL/灰度/分析/SFT
 │   │   ├── mcp/           # MCP 客户端（JSON-RPC over httpx，调 Java 业务服务）
 │   │   ├── prompts/       # Prompt 注册表（加载 YAML）
-│   │   ├── services/      # 兼容用例编排（ChatService + LangGraph）
+│   │   ├── services/      # 旧用例编排（ChatService，已不在生产链路）
 │   │   ├── api/v1/        # HTTP 路由：chat/harness/effect/journal/tools/misc/health
 │   │   ├── schemas/       # Pydantic 契约（含 harness/effect）
 │   │   ├── eval/          # 评测执行、指标、门禁
@@ -61,46 +61,47 @@ Python 业务逻辑 ──MCP(JSON-RPC)──► services/mcp-business ──►
 | Python 业务代码直连 MySQL | Java 业务服务是业务一致性的唯一入口 | 只经 `app/mcp/client.py` 调用 MCP 工具 |
 | 任何层导入 `core.config` 之外的具体实现 | 硬编码依赖 | 通过 `core.config.settings` 读取配置 |
 
-> `services/chat_service.py` 里用**局部 import**（函数体内 `from sqlalchemy import text`）是有意为之：避免模块级加载重量依赖，也方便测试时替换。
+> 旧编排 `services/chat_service.py` 里用**局部 import**（函数体内 `from sqlalchemy import text`）是有意为之：避免模块级加载重量依赖，也方便测试时替换。
 > `app/effect` 为 HITL 恢复 Turn 会调用 `app/harness` 的 repository/runner——属于效果工程对 Harness 运行时的受控依赖。
 
 ## 三、一次对话的完整链路
 
-### 生产主链路：`/v1/harness/*`（Harness Turn 运行 `CoachWorkflow`）
+### 生产主链路：`/v1/harness/*` 与兼容入口 `/v1/chat/*`
+
+`/v1/harness/*` 暴露完整资源模型；旧客户端调用的 `/v1/chat/*`（stream / messages）是 Harness 兼容层：创建同样的 Harness Turn（workflow=coach），并把 `turn_events` 翻译回旧 SSE 协议。两条入口底层都运行 `CoachWorkflow`。
 
 | 步 | 位置 | 职责 | 关键点 |
 | --- | --- | --- | --- |
-| 1 | `api/v1/harness.py` | 鉴权、参数校验 | 创建/查询 Workspace、Session、Turn；流式走 SSE |
-| 2 | `harness/runner.py` | 受理 Turn | 幂等键去重、deadline、取消标记；sync/async/stream 三模式 |
+| 1 | `api/v1/harness.py` / `api/v1/chat.py` | 鉴权、参数校验、创建入口 | 资源/幂等/Turn 创建；`/v1/chat/*` 自动准备默认 Workspace+Session |
+| 2 | `harness/runner.py` | 受理并执行 Turn | 幂等键去重、deadline、取消标记；sync/async/stream 三模式；`_claim` 完成 `pending→running` |
 | 3 | `harness/state_machine.py` | 状态机流转 | `pending → running → waiting_tool/waiting_human → succeeded/failed/cancelled/timed_out` |
-| 4 | `harness/workflow.py::get_workflow` | 取业务工作流 | 默认懒加载 `CoachWorkflow`；async 模式经 `harness/queue.py`（Redis）调度 |
-| 5 | `agents/coach_workflow.py` | 编排业务步骤 | `entry → (crisis) / retrieve → similar_cases → generate → guard → assess → action/commit_action → reflect`，节点复用 `agents/nodes.py` |
-| 6 | `effect/` | 效果与治理 | 案例检索、结构化评估/置信度、灰度分桶；低置信/高风险生成 `hitl_reviews` 挂起 `waiting_human` |
+| 4 | `harness/workflow.py::get_workflow` | 取业务工作流 | 默认懒加载 `CoachWorkflow`；async 模式经 `harness/queue.py`（Redis list）调度，Redis 不可用回退进程内 |
+| 5 | `agents/coach_workflow.py` | 编排业务步骤 | `entry → crisis（命中即结束）` 或 `similar_cases → retrieve → generate → guard（失败回环一次）→ assess（可 HITL 挂起）→ action → commit_action（可选）→ reflect`，节点复用 `agents/nodes.py` |
+| 6 | `effect/` | 效果与治理 | 案例检索、结构化评估/置信度、灰度分桶；低置信/高风险/guard_flags 生成 `hitl_reviews` 挂起 `waiting_human` |
 | 7 | `mcp/client.py` | 调 Java 业务工具 | `commit_action` 开启时经 MCP `create_commitment`；记录 `agent_tool_calls` / `agent_artifacts` |
-| 8 | `harness/events.py` + `repository.py` | 事件与检查点 | 每步写 `turn_events`（append-only）与 `turn_checkpoints`，支撑 SSE 重放、重试与断点恢复 |
+| 8 | `harness/events.py` + `repository.py` | 事件与检查点 | 每步写 `turn_events`（append-only）与 `turn_checkpoints`（state+next_step），支撑 SSE 重放、重试与断点恢复 |
 | 9 | `harness/runner.py` | 结果落库 | 写 `agent_messages` / `agent_artifacts`，更新 Turn 状态与输出（失败可重试/取消/人工审核恢复） |
 
+> `/v1/chat/*` 兼容层细节见 `app/api/v1/chat.py`；`/v1/harness/*` 直接支持 HITL/重试/断点恢复/SSE 重放。
 > HITL 审核结论经 `app/effect/hitl.py` 调用 Harness 运行时从检查点恢复 Turn。
 
-### 兼容 / 离线评测链路：`POST /v1/chat`（ChatService + LangGraph）
+### 离线评测 / 本地调试链路：LangGraph 图（非生产）
 
-以 `POST /api/v1/chat` 为例：
+`app/eval/runner.py` 在 `use_llm=True` 时直接调用 `agents/graph.py::get_graph().ainvoke(state)`，用于黄金集离线评测；`ChatService` 保留但不在生产请求链路上。
 
 | 步 | 位置 | 职责 | 关键点 |
 | --- | --- | --- | --- |
-| 1 | `api/v1/chat.py` | 鉴权、参数校验、限流 | Pydantic 校验失败统一 422 |
-| 2 | `services/chat_service.py` | 读历史 / 情绪上下文 / 用户画像 | 只读最近 6 轮，控制 token |
-| 3 | `agents/state.py::make_initial_state` | 构造 `CoachState` | 状态是 TypedDict，可序列化 |
-| 4 | `agents/graph.py` | LangGraph 编排 | 图已编译成单例 |
-| 5 | `agents/nodes.py::entry_node` | 意图识别 + 安全检测 | **安全检测最先执行** |
-| 6 | `agents/graph.py::_route_from_entry` | 危机短路路由 | 危机 → `crisis` 节点 → END |
-| 7 | `agents/nodes.py::retrieve_node` | 混合检索 | 向量 + BM25 + RRF + 重排 |
-| 8 | `agents/nodes.py::generate_node` | 渲染 Prompt、调用网关 | 渲染后校验不泄露 system prompt |
-| 9 | `agents/nodes.py::guard_node` | 输出守卫 | 诊断词 / 引用缺失 / 提示注入 |
-| 10 | `agents/graph.py::_route_from_guard` | 失败回环补检索 | 最多重试 1 次 |
-| 11 | `agents/nodes.py::action_node` | 提取微行动 | 必须落到 ≤5 分钟动作 |
-| 12 | `agents/nodes.py::reflect_node` | 反思与埋点 | 记录 trace、cost、usage |
-| 13 | `services/chat_service.py::_persist` | 落库 | 落库失败不阻断响应 |
+| 1 | `eval/runner.py` + `agents/state.py::make_initial_state` | 构造评测 State | 输入来自 `packages/datasets/golden/*.jsonl` |
+| 2 | `agents/graph.py` | LangGraph 编排 | 单例编译；节点直接复用 `agents/nodes.py` |
+| 3 | `agents/nodes.py::entry_node` | 意图识别 + 安全检测 | **安全检测最先执行** |
+| 4 | `agents/graph.py::_route_from_entry` | 危机短路路由 | 危机 → `crisis_node` → END |
+| 5 | `agents/nodes.py::retrieve_node` | 混合检索 | 向量 + BM25 + RRF + 重排 |
+| 6 | `agents/nodes.py::generate_node` | 渲染 Prompt、调用网关 | 四段式输出 |
+| 7 | `agents/nodes.py::guard_node` + `_route_from_guard` | 输出守卫 + 回环 | 诊断词 / 引用缺失 / 提示注入；最多重试 1 次 |
+| 8 | `agents/nodes.py::action_node` / `reflect_node` | 微行动 + trace/usage | ≤5 分钟动作；汇总 usage/trace（最终落库由生产 runner 负责） |
+| 9 | `eval/metrics.py` + `eval/gate.py` | 指标与门禁 | 与 baseline 对比，跌超阈值阻断 |
+
+> 本地排查生产链路优先用 `GET /v1/harness/turns/{id}/trace`、`/events` 或 `/stream`；LangGraph 直连仅用于离线评测与节点级调试。
 
 ### 状态对象 `CoachState`
 
@@ -108,16 +109,21 @@ Python 业务逻辑 ──MCP(JSON-RPC)──► services/mcp-business ──►
 
 | 字段 | 含义 | 谁写 |
 | --- | --- | --- |
-| `query` | 用户本轮输入 | 初始 |
-| `intent` | 意图枚举（含 `CRISIS`） | entry |
-| `history` | 历史对话 | 初始 |
-| `emotion_context` | 近期情绪记录摘要 | 初始 |
-| `chunks` / `citations` | 检索结果 | retrieve |
-| `answer` | 最终回答 | generate |
-| `sections` | 四段式解析结果 | generate |
-| `usage` | token / 成本 / guard flags | 多节点累加 |
-| `retry_count` | guard 重试次数 | 路由函数 |
-| `safety` | 安全判定结果 | entry / guard |
+| `query` / `history` / `emotion_context` / `user_profile` | 本轮输入与上下文 | `CoachWorkflow.initial_state`（或离线 `make_initial_state`） |
+| `tool_id` / `tool_focus` | 首页工具上下文 | 初始 |
+| `flag_assignments` | 本 Turn 的灰度分桶结果 | `initial_state`（`effect.flags`） |
+| `intent` | 意图枚举（含 `CRISIS` / `MEDICAL`） | entry |
+| `similar_cases` | 相似案例参考 | similar_cases |
+| `citations` / `retrieved_chunks` / `search_diagnostics` | 检索结果与诊断 | retrieve |
+| `answer` / `sections` | 最终回答与四段式解析 | generate |
+| `assessment` / `confidence` / `confidence_band` / `tags` | 结构化评估与置信度 | assess |
+| `hitl` | 人工审核状态（not_required / approved / rejected） | assess |
+| `micro_action` | 微行动 | action |
+| `commitment` / `tool_calls` | Java MCP 承诺与工具调用记录 | commit_action |
+| `usage` / `cost_cny` / `prompt_version` | 用量、成本、Prompt 版本 | 多节点累加 |
+| `retry_count` | guard 回环次数 | `CoachWorkflow.next_step` |
+| `safety` / `guard_flags` | 安全判定与守卫问题数 | entry / guard |
+| `trace` | 每步耗时与摘要 | 各步骤追加 |
 
 ## 四、关键组件定位
 
@@ -180,11 +186,12 @@ docker compose up -d --build mcp-business      # 业务服务：连同 MySQL/Rab
 1. `agents/state.py` — 意图枚举加一项
 2. `agents/safety.py` — 如需专属安全规则则加
 3. `agents/nodes.py` — entry 的意图识别加分支
-4. `agents/graph.py` — 如需新节点则加边
-5. `prompts/system/*.yaml` — 加对应 Prompt
-6. `packages/datasets/golden/` — 补评测用例
-7. `app/eval/metrics.py` — 如需新指标则加
-8. `docs/API.md` / `docs/ARCHITECTURE.md` — 同步文档
+4. `agents/coach_workflow.py` — 同步 `next_step` / `run_step`（生产步骤）
+5. `agents/graph.py` — 离线评测图如需新节点则加边
+6. `prompts/system/*.yaml` — 加对应 Prompt
+7. `packages/datasets/golden/` — 补评测用例
+8. `app/eval/metrics.py` — 如需新指标则加
+9. `docs/API.md` / `docs/ARCHITECTURE.md` — 同步文档
 
 ### 扩展：平台升级模块
 

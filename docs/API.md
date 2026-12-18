@@ -128,6 +128,8 @@ Base URL: `https://api.lumina.app/v1`
 
 ## AI 对话
 
+> `/v1/chat/*` 是 **Harness 兼容入口**：每次对话底层都会创建一个 Harness Turn（`workflow=coach`，自动准备默认 Workspace/Session）并执行 `CoachWorkflow`，再把 Turn 事件翻译为下文的旧响应/SSE 协议（四段式标签会自动剥离）。需要完整能力（Workspace / Turn 状态机 / 幂等 / 取消 / 重试 / 断点恢复 / 人工审核 / 事件重放）时请直接使用本文末尾「平台工程扩展接口 → Agent Harness（`/v1/harness/*`）」。
+
 ### `POST /chat/stream`  (SSE)
 
 **请求**
@@ -176,6 +178,8 @@ data: {"code":"RATE_LIMITED","message":"请求过于频繁，请稍后再试"}
 > 流式实现的两个关键点：
 > 1. 每个 SSE 事件带 `event:` 类型，前端可分别处理正文/引用/微行动。
 > 2. `meta` 事件先于 `delta` 发出，让前端能提前渲染骨架并显示"思考中"。
+>
+> 底层实现：后台执行 Harness Turn，`tail_turn_events` 尾随 `turn_events`；`generate` 节点通过 sink 逐 token 写 `message.delta`，这里翻译为 `delta` 并剥离 `<共情>/<洞察>/<依据>/<微行动>` 标签；`citations` 事件转 `citation`；`turn.completed` 的 `micro_action` / `sections.action` 转 `action`。
 
 ### `POST /chat/messages`（非流式，便于自动化测试）
 
@@ -200,11 +204,15 @@ data: {"code":"RATE_LIMITED","message":"请求过于频繁，请稍后再试"}
 }
 ```
 
-### `GET /chat/sessions?limit=20&cursor=...`
+### `GET /harness/sessions?workspace_id=...&limit=20&offset=0`
 
-会话列表（用于"我的对话"页）。
+会话列表（用于"我的对话"页）。Harness 会话接口，返回 `SessionOut` 数组（`id / workspace_id / title / status / meta / turn_count / ...`）。
 
-### `GET /chat/sessions/{session_id}/messages`
+### `GET /harness/sessions/{session_id}/messages?limit=100&offset=0`
+
+会话消息列表（Harness 接口；同会话下可用 `GET /harness/sessions/{session_id}/turns` 查 Turn 列表）。
+
+> 旧文档中的 `/chat/sessions*` 端点在代码中不存在；会话与消息请统一走 `/v1/harness/sessions*`。
 
 ### `POST /chat/feedback`
 

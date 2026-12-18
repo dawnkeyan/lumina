@@ -15,7 +15,7 @@ users 1──n journal_entries
   │        │
   │        └──(派生) journal_insights
   │
-  ├──n chat_sessions 1──n chat_messages
+  ├──n chat_sessions 1──n chat_messages        -- 旧编排表（保留历史数据）
   │                      │
   │                      └──n chat_feedback 1──1 bad_cases
   │
@@ -23,6 +23,11 @@ users 1──n journal_entries
   ├──n strength_sessions 1──n strength_answers
   ├──n user_profiles
   └──n llm_calls
+
+-- 生产对话链路使用 2.8 的 Harness 表：
+-- users 1──n agent_workspaces 1──n agent_sessions 1──n agent_turns
+--              agent_turns 1──n agent_messages / agent_tool_calls / agent_artifacts /
+--              turn_events / turn_checkpoints
 
 kb_documents 1──n kb_chunks (embedding vector(1024))
 ```
@@ -68,7 +73,9 @@ CREATE INDEX idx_journal_user_time ON journal_entries(user_id, occurred_at DESC)
 CREATE INDEX idx_journal_user_emotion ON journal_entries(user_id, emotion);
 ```
 
-### 2.3 `chat_sessions` / `chat_messages`
+### 2.3 `chat_sessions` / `chat_messages`（旧编排表）
+
+> 这两张表由旧 `ChatService` 链路使用，当前保留以兼容历史数据；生产对话已切到 2.8 的 `agent_sessions` / `agent_turns` / `agent_messages` / `turn_events` / `turn_checkpoints`。
 
 ```sql
 CREATE TABLE chat_sessions (

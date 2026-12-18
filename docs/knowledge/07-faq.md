@@ -1,7 +1,7 @@
 # 07 · FAQ 与故障速查
 
 > 目的：把重复出现的问题固化成答案，把排查动作固化成命令。
-> 最后更新：2026-12-17
+> 最后更新：2026-12-18
 
 ## 一、环境搭建
 
@@ -77,6 +77,29 @@ Nginx 必须关缓冲。`ops/docker/nginx.conf` 已配置 `proxy_buffering off;`
 
 ### Q9：怎么本地调试 Agent 流程？
 
+生产请求（小程序/H5 调 `/v1/chat/*`，或直接调 `/v1/harness/*`）底层都会创建 Harness Turn 并执行 `app/agents/coach_workflow.py`。排查「为什么慢/为什么贵/卡在哪一步」优先用 Harness 可观测接口：
+
+```bash
+# 1. 建会话（默认 dev 用户；/v1/chat/messages 内部也会自动建默认 Workspace+Session）
+curl -s -X POST http://localhost:8000/v1/harness/sessions \
+  -H 'Content-Type: application/json' -d '{"session_id":"s1"}' | jq
+
+# 2. 提交 Turn（mode=sync|async|stream），记下返回的 turn_id
+curl -s -X POST http://localhost:8000/v1/harness/sessions/s1/turns \
+  -H 'Content-Type: application/json' -d '{"message":"我压力好大","mode":"sync"}' | jq
+
+# 3. 查看完整 trace：状态、current_step、检查点、事件摘要、节点耗时、usage、检索诊断
+curl -s http://localhost:8000/v1/harness/turns/<turn_id>/trace | jq
+
+# 4. 按 seq 增量查事件；或用 SSE 断线重放
+curl -s 'http://localhost:8000/v1/harness/turns/<turn_id>/events?after_seq=0' | jq
+curl -sN -H 'Last-Event-ID: <seq>' http://localhost:8000/v1/harness/turns/<turn_id>/stream
+```
+
+也可以直接查库：`turn_events`（append-only 事件日志）、`turn_checkpoints`（每步 state + next_step）、`agent_turns`（状态与 output）。事件、检查点、HITL 恢复与 SSE 重放的语义见 `docs/PLATFORM_UPGRADE.md`。
+
+只有需要单独调试节点逻辑（非生产链路）时，才直连离线 LangGraph 图（`app/eval/runner.py::_call_agent` 也是这么调的）：
+
 ```python
 from app.agents.graph import get_graph
 from app.agents.state import make_initial_state
@@ -88,9 +111,7 @@ print(result["answer"])
 print(result["trace"])   # 每个节点的耗时与用量
 ```
 
-`result["trace"]` 是排查「为什么慢/为什么贵」的第一入口。
-
-生产 Turn（`/v1/harness/*`）走 `app/harness` + `app/agents/coach_workflow.py`：先建 Workspace/Session，再提交 Turn；调试时查 `turn_events` / `turn_checkpoints`，或用 SSE 接口带 `Last-Event-ID` 重放。详见 `docs/PLATFORM_UPGRADE.md`。
+> `get_graph().ainvoke` 仅用于离线评测与本地节点级调试；生产 Turn 走 `app/harness` + `CoachWorkflow`，线上问题不要按 LangGraph 直连链路来判断。
 
 ## 三、检索
 
@@ -131,7 +152,7 @@ docker compose --profile search up -d
 
 ### Q13：怎么知道一次对话花了多少钱？
 
-`chat_messages` 表有 `cost_cny` 字段，`llm_calls` 表有逐次调用的明细。也可以看 Grafana 的「LLM 调用与成本趋势」面板。
+生产 Turn 的用量与成本在 `agent_turns.output` 的 `usage` / `cost_cny`（同时冗余在 assistant 的 `agent_messages.meta`），逐次调用明细在 `llm_calls`（按 `trace_id` / `feature` 归因）。也可以看 Grafana 的「LLM 调用与成本趋势」面板。
 
 ### Q14：成本超预算了怎么办
 
@@ -201,8 +222,8 @@ docker compose up -d
 
 1. 用用户报的 `trace_id` 查日志：`docker compose logs api | grep <trace_id>`
 2. 查链路：Grafana → Tempo（如果部署了）
-3. 查数据库：`chat_messages` 按 trace_id 查原始记录
-4. 查成本：`llm_calls` 按 trace_id 查逐次调用
+3. 查数据库：生产 Turn 查 `agent_turns` / `agent_messages` / `turn_events`（按 `turn_id`；`message_id` 可反查 Turn），旧版 `chat_messages` 仅历史数据
+4. 查成本：`llm_calls` 按 `trace_id` 查逐次调用，或用 `GET /v1/harness/turns/{id}/trace` 看 `usage` / `node_trace`
 
 ## 七、协作
 
