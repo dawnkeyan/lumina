@@ -300,7 +300,7 @@ lumina/
 │           │   └── util/          #   参数、哈希、时间工具
 │           ├── main/resources/
 │           │   ├── application.yml #  端口/数据源/RabbitMQ 配置
-│           │   └── schema.sql     #   MySQL 5 张业务表（幂等建表）
+│           │   └── schema.sql     #   MySQL 5 张业务表：承诺/预约/幂等/Outbox/对账（幂等建表）
 │           └── test/java/com/lumina/mcp/domain/StateMachineTest.java # 状态机测试
 │
 ├── packages/                      # 跨服务共享的「资产」，不含运行时代码

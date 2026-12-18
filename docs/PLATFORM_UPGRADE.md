@@ -256,8 +256,9 @@ Streamable HTTP endpoint `POST /mcp`（JSON-RPC 2.0），健康检查 `GET /heal
 
 ### 4.5 MySQL 表
 
-`commitments`、`consult_bookings`、`idempotency_records`、`outbox_events`、`reconciliation_runs`
-（建表脚本 `services/mcp-business/src/main/resources/schema.sql`，启动时幂等执行）。
+`commitments`（用户承诺）、`consult_bookings`（咨询预约）、`idempotency_records`（幂等记录）、
+`outbox_events`（Outbox 事件）、`reconciliation_runs`（对账执行记录）
+（建表脚本 `services/mcp-business/src/main/resources/schema.sql`，启动时幂等执行，表与字段均带中文注释）。
 
 ### 4.6 Python 侧接入
 
