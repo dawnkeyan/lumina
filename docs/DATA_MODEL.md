@@ -11,45 +11,46 @@
 ## 1. 实体关系
 
 ```
-users 1──n journal_entries
+users（用户）1──n journal_entries（情绪打卡）
   │        │
-  │        └──(派生) journal_insights
+  │        └──(派生) journal_insights（每日洞察）
   │
-  ├──n chat_sessions 1──n chat_messages        -- 旧编排表（保留历史数据）
+  ├──n chat_sessions（对话会话）1──n chat_messages（对话消息）        -- 旧编排表（保留历史数据）
   │                      │
-  │                      └──n chat_feedback 1──1 bad_cases
+  │                      └──n chat_feedback（消息反馈）1──1 bad_cases（BadCase 记录）
   │
-  ├──n reflections
-  ├──n strength_sessions 1──n strength_answers
-  ├──n user_profiles
-  └──n llm_calls
+  ├──n reflections（认知重构会话）
+  ├──n strength_sessions（优势测评会话）1──n strength_answers（优势测评答题记录）
+  ├──n user_profiles（用户画像）
+  └──n llm_calls（模型调用流水）
 
 -- 生产对话链路使用 2.8 的 Harness 表：
--- users 1──n agent_workspaces 1──n agent_sessions 1──n agent_turns
---              agent_turns 1──n agent_messages / agent_tool_calls / agent_artifacts /
---              turn_events / turn_checkpoints
+-- users（用户）1──n agent_workspaces（工作区）1──n agent_sessions（Agent 会话）1──n agent_turns（Turn 执行单元）
+--              agent_turns 1──n agent_messages（Turn 消息）/ agent_tool_calls（工具调用）/ agent_artifacts（结构化产物）/
+--              turn_events（Turn 事件日志）/ turn_checkpoints（节点状态快照）
 
-kb_documents 1──n kb_chunks (embedding vector(1024))
+kb_documents（知识库文档）1──n kb_chunks（知识库分块） (embedding vector(1024))
 ```
 
 ---
 
 ## 2. 表定义
 
-### 2.1 `users`
+### 2.1 `users`（用户）
 
 ```sql
+-- 表：users（用户）
 CREATE TABLE users (
-    id              TEXT PRIMARY KEY,              -- u_<ulid>
-    wechat_openid   TEXT UNIQUE NOT NULL,
-    unionid         TEXT,
-    nickname        TEXT,
-    avatar_url      TEXT,
-    status          TEXT NOT NULL DEFAULT 'active',  -- active | deleted | banned
-    settings        JSONB NOT NULL DEFAULT '{}',      -- 推送时间、语言、隐私开关
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    deleted_at      TIMESTAMPTZ
+    id              TEXT PRIMARY KEY,              -- 用户 ID，格式 u_<ulid>
+    wechat_openid   TEXT UNIQUE NOT NULL,          -- 微信小程序 OpenID（唯一业务标识）
+    unionid         TEXT,                          -- 微信开放平台 UnionID（跨应用统一身份）
+    nickname        TEXT,                          -- 用户昵称
+    avatar_url      TEXT,                          -- 头像 URL
+    status          TEXT NOT NULL DEFAULT 'active',  -- 账号状态：active=正常 | deleted=已删除 | banned=已封禁
+    settings        JSONB NOT NULL DEFAULT '{}',      -- 用户设置：推送时间、语言、隐私开关
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),  -- 创建时间（UTC）
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),  -- 更新时间（UTC）
+    deleted_at      TIMESTAMPTZ                          -- 软删除时间（UTC），非空表示账号已注销/删除
 );
 CREATE INDEX idx_users_openid ON users(wechat_openid);
 ```
@@ -57,55 +58,58 @@ CREATE INDEX idx_users_openid ON users(wechat_openid);
 ### 2.2 `journal_entries`（情绪打卡）
 
 ```sql
+-- 表：journal_entries（情绪打卡）
 CREATE TABLE journal_entries (
-    id            TEXT PRIMARY KEY,
-    user_id       TEXT NOT NULL REFERENCES users(id),
-    emotion       TEXT NOT NULL,                    -- joy|calm|expectation|gratitude|
-                                                    -- fatigue|anxiety|sadness|anger
-    intensity     SMALLINT NOT NULL CHECK (intensity BETWEEN 1 AND 5),
-    tags          TEXT[] NOT NULL DEFAULT '{}',     -- work|interpersonal|body|finance|self|future
-    content       TEXT,                             -- ≤ 500 字
-    occurred_at   TIMESTAMPTZ NOT NULL,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    source        TEXT NOT NULL DEFAULT 'manual'    -- manual|import|agent
+    id            TEXT PRIMARY KEY,                 -- 打卡记录 ID
+    user_id       TEXT NOT NULL REFERENCES users(id), -- 所属用户 ID，关联 users.id
+    emotion       TEXT NOT NULL,                    -- 情绪类型：joy=喜悦 | calm=平静 | expectation=期待 | gratitude=感激 |
+                                                    -- fatigue=疲惫 | anxiety=焦虑 | sadness=悲伤 | anger=愤怒
+    intensity     SMALLINT NOT NULL CHECK (intensity BETWEEN 1 AND 5), -- 情绪强度：1（最低）~ 5（最高）
+    tags          TEXT[] NOT NULL DEFAULT '{}',     -- 情绪标签：work=工作 | interpersonal=人际 | body=身体 | finance=财务 | self=自我 | future=未来
+    content       TEXT,                             -- 打卡正文，≤ 500 字
+    occurred_at   TIMESTAMPTZ NOT NULL,             -- 情绪发生时间（UTC）
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(), -- 记录创建时间（UTC）
+    source        TEXT NOT NULL DEFAULT 'manual'    -- 数据来源：manual=手动打卡 | import=历史导入 | agent=Agent 记录
 );
 CREATE INDEX idx_journal_user_time ON journal_entries(user_id, occurred_at DESC);
 CREATE INDEX idx_journal_user_emotion ON journal_entries(user_id, emotion);
 ```
 
-### 2.3 `chat_sessions` / `chat_messages`（旧编排表）
+### 2.3 `chat_sessions` / `chat_messages`（对话会话 / 对话消息，旧编排表）
 
 > 这两张表由旧 `ChatService` 链路使用，当前保留以兼容历史数据；生产对话已切到 2.8 的 `agent_sessions` / `agent_turns` / `agent_messages` / `turn_events` / `turn_checkpoints`。
 
 ```sql
+-- 表：chat_sessions（对话会话，旧编排表）
 CREATE TABLE chat_sessions (
-    id              TEXT PRIMARY KEY,
-    user_id         TEXT NOT NULL REFERENCES users(id),
-    title           TEXT,                           -- 由首条消息自动生成
-    summary         TEXT,                           -- 结构化摘要，滚动压缩用
-    summary_state   JSONB,                          -- {topics, advice_given, user_facts}
-    turn_count      INT NOT NULL DEFAULT 0,
-    total_tokens    INT NOT NULL DEFAULT 0,
-    total_cost_cny  NUMERIC(10,6) NOT NULL DEFAULT 0,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              TEXT PRIMARY KEY,              -- 会话 ID
+    user_id         TEXT NOT NULL REFERENCES users(id), -- 所属用户 ID，关联 users.id
+    title           TEXT,                          -- 会话标题，由首条消息自动生成
+    summary         TEXT,                          -- 会话结构化摘要，滚动压缩用
+    summary_state   JSONB,                         -- 摘要状态：{topics=已聊主题, advice_given=已给建议, user_facts=用户事实}
+    turn_count      INT NOT NULL DEFAULT 0,        -- 对话轮次数
+    total_tokens    INT NOT NULL DEFAULT 0,        -- 累计消耗 token 数
+    total_cost_cny  NUMERIC(10,6) NOT NULL DEFAULT 0, -- 累计调用成本（人民币元）
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()  -- 更新时间（UTC）
 );
 CREATE INDEX idx_sessions_user ON chat_sessions(user_id, updated_at DESC);
 
+-- 表：chat_messages（对话消息，旧编排表）
 CREATE TABLE chat_messages (
-    id              TEXT PRIMARY KEY,
-    session_id      TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
-    user_id         TEXT NOT NULL,
-    role            TEXT NOT NULL,                  -- user|assistant|system
-    content         TEXT NOT NULL,
-    sections        JSONB,                          -- {empathy, insight, evidence[], action}
-    citations       JSONB,                          -- [{id,chunk_id,title,score,evidence_level}]
-    intent          TEXT,
-    safety_verdict  JSONB,                          -- {is_cris, is_medical, model_used}
-    prompt_version  TEXT,
-    trace_id        TEXT,
-    latency_ms      INT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    id              TEXT PRIMARY KEY,              -- 消息 ID
+    session_id      TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, -- 所属会话 ID，关联 chat_sessions.id
+    user_id         TEXT NOT NULL,                 -- 所属用户 ID
+    role            TEXT NOT NULL,                 -- 消息角色：user=用户 | assistant=助手 | system=系统
+    content         TEXT NOT NULL,                 -- 消息正文
+    sections        JSONB,                         -- 四段式回复内容：{empathy=共情, insight=洞察, evidence[]=依据, action=微行动}
+    citations       JSONB,                         -- 引用列表：[{id, chunk_id, title, score, evidence_level}]
+    intent          TEXT,                          -- 用户意图分类
+    safety_verdict  JSONB,                         -- 安全判定结果：{is_cris=是否危机, is_medical=是否医疗, model_used=判定模型}
+    prompt_version  TEXT,                          -- Prompt 版本号
+    trace_id        TEXT,                          -- 链路追踪 ID
+    latency_ms      INT,                           -- 响应耗时（毫秒）
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 CREATE INDEX idx_messages_session ON chat_messages(session_id, created_at);
 ```
@@ -113,24 +117,25 @@ CREATE INDEX idx_messages_session ON chat_messages(session_id, created_at);
 ### 2.4 `llm_calls`（调用审计与成本归因）
 
 ```sql
+-- 表：llm_calls（模型调用流水与成本归因）
 CREATE TABLE llm_calls (
-    id                TEXT PRIMARY KEY,
-    trace_id          TEXT,
-    user_id           TEXT,
-    feature           TEXT NOT NULL,               -- chat|insight|reflection|intent|guard|summary
-    provider          TEXT NOT NULL,               -- dashscope|deepseek|vllm|local
-    model             TEXT NOT NULL,
-    prompt_version    TEXT,
-    prompt_tokens     INT NOT NULL DEFAULT 0,
-    completion_tokens INT NOT NULL DEFAULT 0,
-    cached            BOOLEAN NOT NULL DEFAULT false,
-    latency_ms        INT,
-    ttft_ms           INT,
-    status            TEXT NOT NULL,               -- ok|error|timeout|fallback
-    error_code        TEXT,
-    cost_cny          NUMERIC(10,8) NOT NULL DEFAULT 0,
-    request_meta      JSONB,                       -- temperature、max_tokens、attempt 序号
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                TEXT PRIMARY KEY,            -- 调用流水 ID
+    trace_id          TEXT,                        -- 链路追踪 ID
+    user_id           TEXT,                        -- 关联用户 ID
+    feature           TEXT NOT NULL,               -- 调用场景：chat=对话 | insight=洞察 | reflection=认知重构 | intent=意图识别 | guard=安全护栏 | summary=摘要
+    provider          TEXT NOT NULL,               -- 模型供应商：dashscope=阿里百炼 | deepseek=DeepSeek | vllm=vLLM 自托管 | local=本地模型
+    model             TEXT NOT NULL,               -- 模型名称
+    prompt_version    TEXT,                        -- Prompt 版本号
+    prompt_tokens     INT NOT NULL DEFAULT 0,      -- 输入 token 数
+    completion_tokens INT NOT NULL DEFAULT 0,      -- 输出 token 数
+    cached            BOOLEAN NOT NULL DEFAULT false, -- 是否命中缓存
+    latency_ms        INT,                         -- 总耗时（毫秒）
+    ttft_ms           INT,                         -- 首 token 延迟（毫秒）
+    status            TEXT NOT NULL,               -- 调用状态：ok=成功 | error=失败 | timeout=超时 | fallback=降级
+    error_code        TEXT,                        -- 错误码
+    cost_cny          NUMERIC(10,8) NOT NULL DEFAULT 0, -- 本次调用成本（人民币元）
+    request_meta      JSONB,                       -- 请求元信息：temperature、max_tokens、attempt 序号
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 CREATE INDEX idx_llm_calls_user_time ON llm_calls(user_id, created_at DESC);
 CREATE INDEX idx_llm_calls_feature ON llm_calls(feature, created_at DESC);
@@ -139,36 +144,38 @@ CREATE INDEX idx_llm_calls_trace ON llm_calls(trace_id);
 
 > 这张表是整个系统**最有价值的一张表**。成本、延迟、模型效果、Prompt 版本效果都能从它算出来。
 
-### 2.5 `kb_documents` / `kb_chunks`
+### 2.5 `kb_documents` / `kb_chunks`（知识库文档 / 知识库分块）
 
 ```sql
+-- 表：kb_documents（知识库文档）
 CREATE TABLE kb_documents (
-    id            TEXT PRIMARY KEY,
-    source_path   TEXT NOT NULL UNIQUE,
-    title         TEXT NOT NULL,
-    theory        TEXT,                            -- CBT|PERMA|VIA|行为激活|...
-    tags          TEXT[] NOT NULL DEFAULT '{}',
-    evidence_level SMALLINT NOT NULL CHECK (evidence_level BETWEEN 1 AND 5),
-    applicable_to TEXT[] NOT NULL DEFAULT '{}',
-    contraindications TEXT[] NOT NULL DEFAULT '{}',
-    license       TEXT NOT NULL DEFAULT 'original',
-    content_hash  TEXT NOT NULL,                   -- 内容变更检测
-    doc_version   INT NOT NULL DEFAULT 1,
-    ingested_at   TIMESTAMPTZ,
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id            TEXT PRIMARY KEY,                -- 文档 ID
+    source_path   TEXT NOT NULL UNIQUE,            -- 源文件路径（唯一）
+    title         TEXT NOT NULL,                   -- 文档标题
+    theory        TEXT,                            -- 理论来源：CBT=认知行为疗法 | PERMA=幸福模型 | VIA=优势测评 | 行为激活 等
+    tags          TEXT[] NOT NULL DEFAULT '{}',    -- 文档标签
+    evidence_level SMALLINT NOT NULL CHECK (evidence_level BETWEEN 1 AND 5), -- 证据等级：1~5，5 表示最强证据
+    applicable_to TEXT[] NOT NULL DEFAULT '{}',    -- 适用人群/场景
+    contraindications TEXT[] NOT NULL DEFAULT '{}', -- 禁忌/不适用情形
+    license       TEXT NOT NULL DEFAULT 'original', -- 内容授权协议
+    content_hash  TEXT NOT NULL,                   -- 内容哈希，用于变更检测
+    doc_version   INT NOT NULL DEFAULT 1,          -- 文档版本号
+    ingested_at   TIMESTAMPTZ,                     -- 入库（向量化）时间（UTC）
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 
+-- 表：kb_chunks（知识库分块）
 CREATE TABLE kb_chunks (
-    id           TEXT PRIMARY KEY,
-    doc_id       TEXT NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE,
-    parent_id    TEXT,                             -- 父子块：小块 -> 大块
-    chunk_index  INT NOT NULL,
-    content      TEXT NOT NULL,
-    token_count  INT NOT NULL,
-    heading_path TEXT[],                           -- ["认知重构", "操作步骤"]
-    metadata     JSONB NOT NULL DEFAULT '{}',
-    embedding    vector(1024) NOT NULL,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id           TEXT PRIMARY KEY,                 -- 分块 ID
+    doc_id       TEXT NOT NULL REFERENCES kb_documents(id) ON DELETE CASCADE, -- 所属文档 ID，关联 kb_documents.id
+    parent_id    TEXT,                             -- 父块 ID（父子块：小块 -> 大块）
+    chunk_index  INT NOT NULL,                     -- 分块在文档内的序号
+    content      TEXT NOT NULL,                    -- 分块文本内容
+    token_count  INT NOT NULL,                     -- 分块 token 数
+    heading_path TEXT[],                           -- 标题层级路径，如 ["认知重构", "操作步骤"]
+    metadata     JSONB NOT NULL DEFAULT '{}',      -- 扩展元数据
+    embedding    vector(1024) NOT NULL,            -- 文本向量（1024 维）
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 CREATE INDEX idx_kb_chunks_embedding ON kb_chunks
     USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
@@ -178,27 +185,28 @@ CREATE INDEX idx_kb_chunks_doc ON kb_chunks(doc_id);
 > **为什么 pgvector 索引参数这样设？**
 > `m=16` 是召回率/内存的平衡点（官方默认 16），`ef_construction=64` 略高于默认 64 保持一致。查询时 `ef_search=200` 远大于默认 40——**检索场景更看重召回**（Recall@80 > 0.95 是硬要求），而 HNSW 的 `ef_search` 越大召回越高、延迟越高，可按 query 类型动态调整（rerank 路径用 200，纯缓存路径用 50）。
 
-### 2.6 `bad_cases`（质量闭环）
+### 2.6 `bad_cases`（BadCase 质量闭环）
 
 ```sql
+-- 表：bad_cases（BadCase 记录）
 CREATE TABLE bad_cases (
-    id                TEXT PRIMARY KEY,
-    user_id           TEXT,
-    session_id        TEXT,
-    message_id        TEXT,
-    priority          TEXT NOT NULL DEFAULT 'P2',  -- P0|P1|P2|P3
-    category          TEXT,                        -- 8 类归因标签
-    source            TEXT NOT NULL,               -- user_report|manual|auto_rule|monitor
-    user_input        TEXT,
-    ai_output         TEXT,
-    auto_tags         TEXT[],
-    status            TEXT NOT NULL DEFAULT 'open',-- open|processing|fixed|wontfix|invalid
-    assignee          TEXT,
-    note              TEXT,
-    promoted_case_id  TEXT,                        -- 提升为黄金集用例后的 id
-    fixed_by          TEXT,                        -- PR 编号
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                TEXT PRIMARY KEY,            -- BadCase ID
+    user_id           TEXT,                        -- 关联用户 ID
+    session_id        TEXT,                        -- 关联会话 ID
+    message_id        TEXT,                        -- 关联消息 ID
+    priority          TEXT NOT NULL DEFAULT 'P2',  -- 优先级：P0=最高 | P1=高 | P2=中 | P3=低
+    category          TEXT,                        -- 8 类归因标签：retrieval=检索 | prompt=提示词 | model=模型 | safety=安全 | format=格式 | context=上下文 | cost=成本 | other=其他
+    source            TEXT NOT NULL,               -- 来源：user_report=用户反馈 | manual=人工录入 | auto_rule=自动规则 | monitor=监控
+    user_input        TEXT,                        -- 用户输入原文
+    ai_output         TEXT,                        -- AI 输出原文
+    auto_tags         TEXT[],                      -- 自动标签
+    status            TEXT NOT NULL DEFAULT 'open',-- 处理状态：open=待处理 | processing=处理中 | fixed=已修复 | wontfix=不修复 | invalid=无效
+    assignee          TEXT,                        -- 负责人
+    note              TEXT,                        -- 备注
+    promoted_case_id  TEXT,                        -- 提升为黄金集用例后的 ID
+    fixed_by          TEXT,                        -- 修复该问题的 PR 编号
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()  -- 更新时间（UTC）
 );
 CREATE INDEX idx_badcases_status ON bad_cases(status, priority, created_at DESC);
 CREATE INDEX idx_badcases_category ON bad_cases(category, created_at DESC);
@@ -207,75 +215,79 @@ CREATE INDEX idx_badcases_category ON bad_cases(category, created_at DESC);
 ### 2.7 其余表（简表）
 
 ```sql
+-- 表：user_profiles（用户画像）
 -- 用户画像：优势、偏好、长期主题（由 worker 从对话中抽取）
 CREATE TABLE user_profiles (
-    user_id        TEXT PRIMARY KEY REFERENCES users(id),
-    strengths      JSONB,          -- [{name, score}]
-    blind_spots    JSONB,
-    preferences    JSONB,          -- 喜欢的干预方式、忌讳的表达
-    long_term_theme JSONB,         -- 反复出现的主题
-    memory_summary TEXT,
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    user_id        TEXT PRIMARY KEY REFERENCES users(id), -- 用户 ID，关联 users.id
+    strengths      JSONB,          -- 优势列表：[{name=优势名, score=得分}]
+    blind_spots    JSONB,          -- 盲点列表
+    preferences    JSONB,          -- 偏好：喜欢的干预方式、忌讳的表达
+    long_term_theme JSONB,         -- 长期主题：反复出现的话题
+    memory_summary TEXT,           -- 长期记忆摘要
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now() -- 更新时间（UTC）
 );
 
--- 认知重构会话
+-- 表：reflections（认知重构会话）
 CREATE TABLE reflections (
-    id                 TEXT PRIMARY KEY,
-    user_id            TEXT NOT NULL REFERENCES users(id),
-    situation          TEXT NOT NULL,
-    automatic_thought  TEXT NOT NULL,
-    emotion            TEXT,
-    intensity_before   SMALLINT,
-    intensity_after    SMALLINT,
-    detected_biases    JSONB,
-    guiding_questions  JSONB,
-    alternative_thought TEXT,
-    answers            JSONB,
-    status             TEXT NOT NULL DEFAULT 'in_progress', -- in_progress|completed
-    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                 TEXT PRIMARY KEY,           -- 认知重构记录 ID
+    user_id            TEXT NOT NULL REFERENCES users(id), -- 所属用户 ID，关联 users.id
+    situation          TEXT NOT NULL,              -- 触发情境
+    automatic_thought  TEXT NOT NULL,              -- 自动化思维
+    emotion            TEXT,                       -- 当时情绪
+    intensity_before   SMALLINT,                   -- 重构前情绪强度（1~5）
+    intensity_after    SMALLINT,                   -- 重构后情绪强度（1~5）
+    detected_biases    JSONB,                      -- 识别到的认知偏差
+    guiding_questions  JSONB,                      -- 引导性提问列表
+    alternative_thought TEXT,                      -- 替代性思维
+    answers            JSONB,                      -- 用户回答
+    status             TEXT NOT NULL DEFAULT 'in_progress', -- 会话状态：in_progress=进行中 | completed=已完成
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 
--- 优势测评
+-- 表：strength_sessions（优势测评会话）
 CREATE TABLE strength_sessions (
-    id         TEXT PRIMARY KEY,
-    user_id    TEXT NOT NULL REFERENCES users(id),
-    status     TEXT NOT NULL DEFAULT 'in_progress',
-    result     JSONB,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE TABLE strength_answers (
-    id           TEXT PRIMARY KEY,
-    session_id   TEXT NOT NULL REFERENCES strength_sessions(id) ON DELETE CASCADE,
-    question_no  INT NOT NULL,
-    question_key TEXT NOT NULL,
-    score        SMALLINT NOT NULL CHECK (score BETWEEN 1 AND 5),
-    answered_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    id         TEXT PRIMARY KEY,                   -- 测评会话 ID
+    user_id    TEXT NOT NULL REFERENCES users(id), -- 所属用户 ID，关联 users.id
+    status     TEXT NOT NULL DEFAULT 'in_progress', -- 测评状态：in_progress=进行中 | completed=已完成
+    result     JSONB,                              -- 测评结果
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()  -- 创建时间（UTC）
 );
 
+-- 表：strength_answers（优势测评答题记录）
+CREATE TABLE strength_answers (
+    id           TEXT PRIMARY KEY,                 -- 答题记录 ID
+    session_id   TEXT NOT NULL REFERENCES strength_sessions(id) ON DELETE CASCADE, -- 所属测评会话 ID，关联 strength_sessions.id
+    question_no  INT NOT NULL,                     -- 题号
+    question_key TEXT NOT NULL,                    -- 题目键（对应优势维度）
+    score        SMALLINT NOT NULL CHECK (score BETWEEN 1 AND 5), -- 得分（1~5）
+    answered_at  TIMESTAMPTZ NOT NULL DEFAULT now() -- 作答时间（UTC）
+);
+
+-- 表：journal_insights（每日洞察）
 -- 异步洞察（每日生成、缓存）
 CREATE TABLE journal_insights (
-    id          TEXT PRIMARY KEY,
-    user_id     TEXT NOT NULL REFERENCES users(id),
-    period      TEXT NOT NULL,          -- 2026-10-20
-    summary     TEXT NOT NULL,
-    patterns    JSONB NOT NULL,
-    generated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    id          TEXT PRIMARY KEY,          -- 洞察 ID
+    user_id     TEXT NOT NULL REFERENCES users(id), -- 所属用户 ID，关联 users.id
+    period      TEXT NOT NULL,             -- 统计周期（日期，如 2026-10-20）
+    summary     TEXT NOT NULL,             -- 洞察摘要
+    patterns    JSONB NOT NULL,            -- 识别到的情绪模式
+    generated_at TIMESTAMPTZ NOT NULL DEFAULT now() -- 生成时间（UTC）
 );
 CREATE UNIQUE INDEX idx_insights_user_period ON journal_insights(user_id, period);
 
--- Prompt 版本
+-- 表：prompt_versions（Prompt 版本）
 CREATE TABLE prompt_versions (
-    id           TEXT PRIMARY KEY,       -- coach@v4
-    name         TEXT NOT NULL,
-    version      INT NOT NULL,
-    content_hash TEXT NOT NULL,
-    body         TEXT NOT NULL,
-    changelog    TEXT,
-    model_scope  TEXT[],
-    status       TEXT NOT NULL DEFAULT 'draft',  -- draft|active|archived
-    eval_scores  JSONB,
-    created_by   TEXT,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id           TEXT PRIMARY KEY,       -- 版本 ID，如 coach@v4
+    name         TEXT NOT NULL,          -- Prompt 名称
+    version      INT NOT NULL,           -- 版本号
+    content_hash TEXT NOT NULL,          -- 内容哈希
+    body         TEXT NOT NULL,          -- Prompt 正文
+    changelog    TEXT,                   -- 变更说明
+    model_scope  TEXT[],                 -- 适用模型范围
+    status       TEXT NOT NULL DEFAULT 'draft',  -- 状态：draft=草稿 | active=生效中 | archived=已归档
+    eval_scores  JSONB,                  -- 评测得分
+    created_by   TEXT,                   -- 创建人
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
     UNIQUE (name, version)
 );
 ```
@@ -289,190 +301,191 @@ CREATE TABLE prompt_versions (
 主键均为带前缀短 ID（`w_/s_/t_/m_/tc_/a_`），`turn_events.id` 为自增 BIGSERIAL。
 
 ```sql
--- 工作区：用户/组织隔离的会话与配置容器
+-- 表：agent_workspaces（工作区：用户/组织隔离的会话与配置容器）
 CREATE TABLE agent_workspaces (
-    id          TEXT PRIMARY KEY,                 -- w_<...>
-    owner_id    TEXT NOT NULL,
-    name        TEXT NOT NULL DEFAULT 'default',
-    description TEXT NOT NULL DEFAULT '',
-    config      JSONB NOT NULL DEFAULT '{}',
-    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id          TEXT PRIMARY KEY,                 -- 工作区 ID，格式 w_<...>
+    owner_id    TEXT NOT NULL,                    -- 归属用户/组织 ID
+    name        TEXT NOT NULL DEFAULT 'default',  -- 工作区名称
+    description TEXT NOT NULL DEFAULT '',         -- 工作区描述
+    config      JSONB NOT NULL DEFAULT '{}',      -- 工作区配置
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(), -- 更新时间（UTC）
     UNIQUE (owner_id, name)
 );
 
--- 会话
+-- 表：agent_sessions（Agent 会话）
 CREATE TABLE agent_sessions (
-    id           TEXT PRIMARY KEY,                -- s_<...>
-    workspace_id TEXT NOT NULL REFERENCES agent_workspaces(id) ON DELETE CASCADE,
-    user_id      TEXT NOT NULL,
-    title        TEXT,
-    status       TEXT NOT NULL DEFAULT 'active',  -- active | archived
-    meta         JSONB NOT NULL DEFAULT '{}',
-    turn_count   INT NOT NULL DEFAULT 0,
-    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+    id           TEXT PRIMARY KEY,                -- 会话 ID，格式 s_<...>
+    workspace_id TEXT NOT NULL REFERENCES agent_workspaces(id) ON DELETE CASCADE, -- 所属工作区 ID，关联 agent_workspaces.id
+    user_id      TEXT NOT NULL,                   -- 所属用户 ID
+    title        TEXT,                            -- 会话标题
+    status       TEXT NOT NULL DEFAULT 'active',  -- 会话状态：active=活跃 | archived=已归档
+    meta         JSONB NOT NULL DEFAULT '{}',     -- 会话扩展元数据
+    turn_count   INT NOT NULL DEFAULT 0,          -- Turn 数量
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()  -- 更新时间（UTC）
 );
 CREATE INDEX idx_agent_sessions_workspace_time ON agent_sessions(workspace_id, updated_at);
 CREATE INDEX idx_agent_sessions_user_time ON agent_sessions(user_id, updated_at);
 
--- Turn：一次完整的「输入 → 编排执行 → 输出」单元
+-- 表：agent_turns（Turn：一次完整的「输入 → 编排执行 → 输出」单元）
 CREATE TABLE agent_turns (
-    id               TEXT PRIMARY KEY,            -- t_<...>
-    session_id       TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
-    workspace_id     TEXT NOT NULL,
-    user_id          TEXT NOT NULL,
+    id               TEXT PRIMARY KEY,            -- Turn ID，格式 t_<...>
+    session_id       TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE, -- 所属会话 ID，关联 agent_sessions.id
+    workspace_id     TEXT NOT NULL,               -- 所属工作区 ID
+    user_id          TEXT NOT NULL,               -- 所属用户 ID
     status           TEXT NOT NULL DEFAULT 'pending',
-    -- pending|running|waiting_tool|waiting_human|succeeded|failed|cancelled|timed_out
-    mode             TEXT NOT NULL DEFAULT 'sync',    -- sync | async | stream
-    input            JSONB NOT NULL DEFAULT '{}',
-    output           JSONB,
-    error            JSONB,
-    idempotency_key  TEXT,
-    request_hash     TEXT,
-    parent_turn_id   TEXT,
-    retry_of         TEXT,
-    deadline_at      TIMESTAMPTZ,
-    started_at       TIMESTAMPTZ,
-    finished_at      TIMESTAMPTZ,
-    cancel_requested BOOLEAN NOT NULL DEFAULT false,
-    retry_count      INT NOT NULL DEFAULT 0,
-    max_retries      INT NOT NULL DEFAULT 2,
-    current_step     TEXT,
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    -- 状态：pending=待执行 | running=执行中 | waiting_tool=等待工具 | waiting_human=等待人工 |
+    --       succeeded=成功 | failed=失败 | cancelled=已取消 | timed_out=已超时
+    mode             TEXT NOT NULL DEFAULT 'sync',    -- 执行模式：sync=同步 | async=异步 | stream=流式
+    input            JSONB NOT NULL DEFAULT '{}',     -- 输入参数
+    output           JSONB,                           -- 输出结果
+    error            JSONB,                           -- 错误信息
+    idempotency_key  TEXT,                            -- 幂等键
+    request_hash     TEXT,                            -- 请求哈希
+    parent_turn_id   TEXT,                            -- 父 Turn ID
+    retry_of         TEXT,                            -- 重试来源 Turn ID
+    deadline_at      TIMESTAMPTZ,                     -- 截止时间（UTC）
+    started_at       TIMESTAMPTZ,                     -- 开始时间（UTC）
+    finished_at      TIMESTAMPTZ,                     -- 结束时间（UTC）
+    cancel_requested BOOLEAN NOT NULL DEFAULT false,  -- 是否已请求取消
+    retry_count      INT NOT NULL DEFAULT 0,          -- 已重试次数
+    max_retries      INT NOT NULL DEFAULT 2,          -- 最大重试次数
+    current_step     TEXT,                            -- 当前执行步骤
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()  -- 更新时间（UTC）
 );
 CREATE UNIQUE INDEX uq_agent_turns_idempotency ON agent_turns(session_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
--- Turn 内消息（用户输入 / 助手回复 / 工具结果）
+-- 表：agent_messages（Turn 内消息：用户输入 / 助手回复 / 工具结果）
 CREATE TABLE agent_messages (
-    id         TEXT PRIMARY KEY,                  -- m_<...>
-    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
-    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
-    user_id    TEXT NOT NULL,
-    role       TEXT NOT NULL,                     -- user | assistant | tool
-    content    TEXT NOT NULL DEFAULT '',
-    sections   JSONB,
-    citations  JSONB,
-    safety     JSONB,
-    meta       JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    id         TEXT PRIMARY KEY,                  -- 消息 ID，格式 m_<...>
+    session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE, -- 所属会话 ID，关联 agent_sessions.id
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE, -- 所属 Turn ID，关联 agent_turns.id
+    user_id    TEXT NOT NULL,                     -- 所属用户 ID
+    role       TEXT NOT NULL,                     -- 消息角色：user=用户 | assistant=助手 | tool=工具
+    content    TEXT NOT NULL DEFAULT '',          -- 消息正文
+    sections   JSONB,                             -- 四段式回复结构
+    citations  JSONB,                             -- 引用列表
+    safety     JSONB,                             -- 安全判定结果
+    meta       JSONB NOT NULL DEFAULT '{}',       -- 扩展元数据
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 
--- 工具调用（内置工具与远程 MCP 工具统一建模）
+-- 表：agent_tool_calls（工具调用：内置工具与远程 MCP 工具统一建模）
 CREATE TABLE agent_tool_calls (
-    id              TEXT PRIMARY KEY,             -- tc_<...>
-    turn_id         TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
-    session_id      TEXT NOT NULL,
-    tool_name       TEXT NOT NULL,
-    provider        TEXT NOT NULL DEFAULT 'builtin', -- builtin | mcp
-    request         JSONB NOT NULL DEFAULT '{}',
-    response        JSONB,
-    status          TEXT NOT NULL DEFAULT 'pending', -- pending|running|succeeded|failed|timed_out
-    error           TEXT,
-    attempt         INT NOT NULL DEFAULT 1,
-    latency_ms      INT,
-    idempotency_key TEXT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    started_at      TIMESTAMPTZ,
-    finished_at     TIMESTAMPTZ
+    id              TEXT PRIMARY KEY,             -- 工具调用 ID，格式 tc_<...>
+    turn_id         TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE, -- 所属 Turn ID，关联 agent_turns.id
+    session_id      TEXT NOT NULL,                -- 所属会话 ID
+    tool_name       TEXT NOT NULL,                -- 工具名称
+    provider        TEXT NOT NULL DEFAULT 'builtin', -- 工具来源：builtin=内置工具 | mcp=远程 MCP 工具
+    request         JSONB NOT NULL DEFAULT '{}',  -- 请求参数
+    response        JSONB,                        -- 响应结果
+    status          TEXT NOT NULL DEFAULT 'pending', -- 状态：pending=待执行 | running=执行中 | succeeded=成功 | failed=失败 | timed_out=已超时
+    error           TEXT,                         -- 错误信息
+    attempt         INT NOT NULL DEFAULT 1,       -- 第几次尝试
+    latency_ms      INT,                          -- 调用耗时（毫秒）
+    idempotency_key TEXT,                         -- 幂等键
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    started_at      TIMESTAMPTZ,                  -- 开始时间（UTC）
+    finished_at     TIMESTAMPTZ                   -- 结束时间（UTC）
 );
 CREATE UNIQUE INDEX uq_agent_tool_calls_idempotency ON agent_tool_calls(turn_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
--- 结构化产物（回答、微行动计划、相似案例、人工审核结论等）
+-- 表：agent_artifacts（结构化产物：回答、微行动计划、相似案例、人工审核结论等）
 CREATE TABLE agent_artifacts (
-    id         TEXT PRIMARY KEY,                  -- a_<...>
-    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
-    session_id TEXT NOT NULL,
-    kind       TEXT NOT NULL,
-    name       TEXT NOT NULL DEFAULT '',
-    content    TEXT NOT NULL DEFAULT '',
-    mime_type  TEXT NOT NULL DEFAULT 'text/plain',
-    meta       JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    id         TEXT PRIMARY KEY,                  -- 产物 ID，格式 a_<...>
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE, -- 所属 Turn ID，关联 agent_turns.id
+    session_id TEXT NOT NULL,                     -- 所属会话 ID
+    kind       TEXT NOT NULL,                     -- 产物类型
+    name       TEXT NOT NULL DEFAULT '',          -- 产物名称
+    content    TEXT NOT NULL DEFAULT '',          -- 产物内容
+    mime_type  TEXT NOT NULL DEFAULT 'text/plain', -- MIME 类型
+    meta       JSONB NOT NULL DEFAULT '{}',       -- 扩展元数据
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 
--- append-only 事件日志：SSE 实时推送与 Last-Event-ID 重放的事实来源
+-- 表：turn_events（append-only 事件日志：SSE 实时推送与 Last-Event-ID 重放的事实来源）
 CREATE TABLE turn_events (
-    id         BIGSERIAL PRIMARY KEY,
-    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
-    seq        INT NOT NULL,
-    event_type TEXT NOT NULL,
-    payload    JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id         BIGSERIAL PRIMARY KEY,             -- 自增事件 ID
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE, -- 所属 Turn ID，关联 agent_turns.id
+    seq        INT NOT NULL,                      -- Turn 内事件序号
+    event_type TEXT NOT NULL,                     -- 事件类型
+    payload    JSONB NOT NULL DEFAULT '{}',       -- 事件负载
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
     UNIQUE (turn_id, seq)
 );
 
--- 节点级状态快照：断点恢复与失败重试的依据
+-- 表：turn_checkpoints（节点级状态快照：断点恢复与失败重试的依据）
 CREATE TABLE turn_checkpoints (
-    id         TEXT PRIMARY KEY,
-    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE,
-    session_id TEXT NOT NULL,
-    step       TEXT NOT NULL,
-    state      JSONB NOT NULL DEFAULT '{}',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    id         TEXT PRIMARY KEY,                  -- 检查点 ID
+    turn_id    TEXT NOT NULL REFERENCES agent_turns(id) ON DELETE CASCADE, -- 所属 Turn ID，关联 agent_turns.id
+    session_id TEXT NOT NULL,                     -- 所属会话 ID
+    step       TEXT NOT NULL,                     -- 步骤名称
+    state      JSONB NOT NULL DEFAULT '{}',       -- 步骤状态快照
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now() -- 创建时间（UTC）
 );
 ```
 
 #### 2.8.2 效果工程（PostgreSQL，4 张）
 
 ```sql
--- 相似案例库（案例级 few-shot 参考，带来源与质量分）
+-- 表：similar_cases（相似案例库：案例级 few-shot 参考，带来源与质量分）
 CREATE TABLE similar_cases (
-    id            TEXT PRIMARY KEY,
-    title         TEXT NOT NULL,
-    scenario      TEXT NOT NULL DEFAULT 'general',
-    tags          TEXT[] NOT NULL DEFAULT '{}',   -- GIN 索引
-    input_text    TEXT NOT NULL,
-    answer_text   TEXT NOT NULL,
-    outcome       TEXT NOT NULL DEFAULT 'helpful', -- helpful|neutral|ineffective
-    quality_score REAL NOT NULL DEFAULT 0.8,
-    source        TEXT NOT NULL DEFAULT 'curated',
-    embedding     vector(1024),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    id            TEXT PRIMARY KEY,               -- 案例 ID
+    title         TEXT NOT NULL,                  -- 案例标题
+    scenario      TEXT NOT NULL DEFAULT 'general', -- 适用场景
+    tags          TEXT[] NOT NULL DEFAULT '{}',   -- 标签（GIN 索引）
+    input_text    TEXT NOT NULL,                  -- 用户输入示例
+    answer_text   TEXT NOT NULL,                  -- 参考回答
+    outcome       TEXT NOT NULL DEFAULT 'helpful', -- 效果评价：helpful=有效 | neutral=一般 | ineffective=无效
+    quality_score REAL NOT NULL DEFAULT 0.8,      -- 质量分（0~1）
+    source        TEXT NOT NULL DEFAULT 'curated', -- 来源
+    embedding     vector(1024),                   -- 文本向量（1024 维）
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()  -- 更新时间（UTC）
 );
 
--- 人工审核队列（低置信度 / 高风险 / 强制审核时生成）
+-- 表：hitl_reviews（人工审核队列：低置信度 / 高风险 / 强制审核时生成）
 CREATE TABLE hitl_reviews (
-    id              TEXT PRIMARY KEY,
-    turn_id         TEXT NOT NULL,
-    session_id      TEXT NOT NULL,
-    user_id         TEXT NOT NULL,
-    message_id      TEXT,
-    reason          TEXT NOT NULL DEFAULT '',
-    status          TEXT NOT NULL DEFAULT 'pending', -- pending|approved|rejected|expired
-    confidence      REAL NOT NULL DEFAULT 0.0,
-    confidence_band TEXT NOT NULL DEFAULT 'low',
-    risk_level      TEXT NOT NULL DEFAULT 'low',
-    tags            TEXT[] NOT NULL DEFAULT '{}',
-    assessment      JSONB NOT NULL DEFAULT '{}',
-    reviewer_id     TEXT,
-    note            TEXT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-    reviewed_at     TIMESTAMPTZ
+    id              TEXT PRIMARY KEY,             -- 审核记录 ID
+    turn_id         TEXT NOT NULL,                -- 关联 Turn ID
+    session_id      TEXT NOT NULL,                -- 关联会话 ID
+    user_id         TEXT NOT NULL,                -- 关联用户 ID
+    message_id      TEXT,                         -- 关联消息 ID
+    reason          TEXT NOT NULL DEFAULT '',     -- 进入人工审核的原因
+    status          TEXT NOT NULL DEFAULT 'pending', -- 审核状态：pending=待审核 | approved=已通过 | rejected=已驳回 | expired=已过期
+    confidence      REAL NOT NULL DEFAULT 0.0,    -- 置信度（0~1）
+    confidence_band TEXT NOT NULL DEFAULT 'low',  -- 置信度区间
+    risk_level      TEXT NOT NULL DEFAULT 'low',  -- 风险等级
+    tags            TEXT[] NOT NULL DEFAULT '{}', -- 标签
+    assessment      JSONB NOT NULL DEFAULT '{}',  -- 评估详情
+    reviewer_id     TEXT,                         -- 审核人 ID
+    note            TEXT,                         -- 审核备注
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
+    reviewed_at     TIMESTAMPTZ                   -- 审核完成时间（UTC）
 );
 
--- 灰度开关
+-- 表：feature_flags（灰度开关）
 CREATE TABLE feature_flags (
-    key             TEXT PRIMARY KEY,
-    description     TEXT NOT NULL DEFAULT '',
-    enabled         BOOLEAN NOT NULL DEFAULT true,
-    rollout_percent INT NOT NULL DEFAULT 100,
-    variants        JSONB NOT NULL DEFAULT '{}',
-    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    key             TEXT PRIMARY KEY,             -- 开关键
+    description     TEXT NOT NULL DEFAULT '',     -- 开关说明
+    enabled         BOOLEAN NOT NULL DEFAULT true, -- 是否启用
+    rollout_percent INT NOT NULL DEFAULT 100,     -- 灰度放量比例（0~100）
+    variants        JSONB NOT NULL DEFAULT '{}',  -- 变体配置
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now() -- 更新时间（UTC）
 );
 
--- 灰度分桶落库：记录某个 Turn 最终命中的变体
+-- 表：flag_assignments（灰度分桶落库：记录某个 Turn 最终命中的变体）
 CREATE TABLE flag_assignments (
-    id         TEXT PRIMARY KEY,
-    flag_key   TEXT NOT NULL,
-    user_id    TEXT NOT NULL,
-    variant    TEXT NOT NULL,
-    turn_id    TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    id         TEXT PRIMARY KEY,                  -- 分配记录 ID
+    flag_key   TEXT NOT NULL,                     -- 开关键
+    user_id    TEXT NOT NULL,                     -- 用户 ID
+    variant    TEXT NOT NULL,                     -- 命中的变体
+    turn_id    TEXT NOT NULL,                     -- 关联 Turn ID
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(), -- 创建时间（UTC）
     UNIQUE (flag_key, turn_id)
 );
 ```
@@ -481,13 +494,13 @@ CREATE TABLE flag_assignments (
 
 权威定义见 [`services/mcp-business/src/main/resources/schema.sql`](../services/mcp-business/src/main/resources/schema.sql)，启动时幂等建表；Python 侧只通过 MCP 工具读写。
 
-| 表 | 作用 | 关键列与约束 |
+| 表名（中文说明） | 作用 | 关键列与约束（中文注释） |
 | --- | --- | --- |
-| `commitments` | 用户承诺与微行动履约 | `id`、`user_id`、`session_id`/`turn_id`、`title`、`action_text`、`due_at`、`status`、`version`（乐观锁） |
-| `consult_bookings` | 咨询预约 | `id`、`user_id`、`counselor_id`、`slot_time`、`topic`、`status`、`reason`、`version` |
-| `idempotency_records` | MCP 工具幂等 | 主键 `(scope, idem_key)` + `request_hash`、`response_json` |
-| `outbox_events` | Outbox 事务消息 | `id`、`aggregate_type`/`aggregate_id`、`event_type`、`payload_json`、`status`、`attempts`、`next_retry_at`、`published_at` |
-| `reconciliation_runs` | 对账执行记录 | `id`、`trigger_source`、`report_json`、`created_at` |
+| `commitments`（用户承诺） | 用户承诺与微行动履约 | `id`（主键）、`user_id`（用户 ID）、`session_id`/`turn_id`（来源会话/Turn）、`title`（承诺标题）、`action_text`（微行动内容）、`due_at`（截止时间）、`status`（状态）、`version`（乐观锁版本号） |
+| `consult_bookings`（咨询预约） | 心理咨询预约记录 | `id`（主键）、`user_id`（用户 ID）、`counselor_id`（咨询师 ID）、`slot_time`（预约时段）、`topic`（咨询主题）、`status`（预约状态）、`reason`（预约原因）、`version`（乐观锁版本号） |
+| `idempotency_records`（幂等记录） | MCP 工具调用幂等保障 | 主键 `(scope, idem_key)`（幂等作用域 + 幂等键）、`request_hash`（请求哈希）、`response_json`（缓存的响应 JSON） |
+| `outbox_events`（Outbox 事件） | Outbox 事务消息投递 | `id`（主键）、`aggregate_type`/`aggregate_id`（聚合类型/聚合 ID）、`event_type`（事件类型）、`payload_json`（事件负载 JSON）、`status`（投递状态）、`attempts`（已尝试次数）、`next_retry_at`（下次重试时间）、`published_at`（投递完成时间） |
+| `reconciliation_runs`（对账执行记录） | 对账任务执行记录 | `id`（主键）、`trigger_source`（触发来源）、`report_json`（对账报告 JSON）、`created_at`（创建时间） |
 
 ---
 
