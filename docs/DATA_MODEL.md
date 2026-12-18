@@ -492,15 +492,15 @@ CREATE TABLE flag_assignments (
 
 #### 2.8.3 Java MCP 业务库（MySQL 8.4 `lumina_business`，5 张）
 
-权威定义见 [`services/mcp-business/src/main/resources/schema.sql`](../services/mcp-business/src/main/resources/schema.sql)，启动时幂等建表；Python 侧只通过 MCP 工具读写。
+权威定义见 [`services/mcp-business/src/main/resources/schema.sql`](../services/mcp-business/src/main/resources/schema.sql)，启动时幂等建表，表与字段均带中文注释；Python 侧只通过 MCP 工具读写。
 
-| 表名（中文说明） | 作用 | 关键列与约束（中文注释） |
+| 表名（中文说明） | 作用 | 全部列与约束（中文注释） |
 | --- | --- | --- |
-| `commitments`（用户承诺） | 用户承诺与微行动履约 | `id`（主键）、`user_id`（用户 ID）、`session_id`/`turn_id`（来源会话/Turn）、`title`（承诺标题）、`action_text`（微行动内容）、`due_at`（截止时间）、`status`（状态）、`version`（乐观锁版本号） |
-| `consult_bookings`（咨询预约） | 心理咨询预约记录 | `id`（主键）、`user_id`（用户 ID）、`counselor_id`（咨询师 ID）、`slot_time`（预约时段）、`topic`（咨询主题）、`status`（预约状态）、`reason`（预约原因）、`version`（乐观锁版本号） |
-| `idempotency_records`（幂等记录） | MCP 工具调用幂等保障 | 主键 `(scope, idem_key)`（幂等作用域 + 幂等键）、`request_hash`（请求哈希）、`response_json`（缓存的响应 JSON） |
-| `outbox_events`（Outbox 事件） | Outbox 事务消息投递 | `id`（主键）、`aggregate_type`/`aggregate_id`（聚合类型/聚合 ID）、`event_type`（事件类型）、`payload_json`（事件负载 JSON）、`status`（投递状态）、`attempts`（已尝试次数）、`next_retry_at`（下次重试时间）、`published_at`（投递完成时间） |
-| `reconciliation_runs`（对账执行记录） | 对账任务执行记录 | `id`（主键）、`trigger_source`（触发来源）、`report_json`（对账报告 JSON）、`created_at`（创建时间） |
+| `commitments`（用户承诺） | 微行动承诺与履约状态跟踪 | `id`（承诺 ID，主键，`cm_` 前缀）、`user_id`（用户 ID）、`session_id`（来源会话 ID）、`turn_id`（来源 Turn ID）、`title`（承诺标题）、`action_text`（微行动内容）、`due_at`（截止时间）、`status`（状态：CREATED=已创建 \| SCHEDULED=已排期 \| IN_PROGRESS=进行中 \| COMPLETED=已完成 \| CANCELLED=已取消 \| EXPIRED=已过期）、`version`（乐观锁版本号）、`created_at`（创建时间）、`updated_at`（更新时间）；索引：`(user_id, status)`、`(status, due_at)` |
+| `consult_bookings`（咨询预约） | 心理咨询/倾诉预约与状态流转 | `id`（预约 ID，主键，`bk_` 前缀）、`user_id`（用户 ID）、`session_id`（来源会话 ID）、`turn_id`（来源 Turn ID）、`counselor_id`（咨询师 ID）、`slot_time`（预约时段）、`topic`（咨询主题）、`status`（状态：PENDING=待确认 \| CONFIRMED=已确认 \| COMPLETED=已完成 \| CANCELLED=已取消 \| NO_SHOW=爽约 \| EXPIRED=已过期）、`reason`（状态变更原因，如取消/对账标记）、`version`（乐观锁版本号）、`created_at`（创建时间）、`updated_at`（更新时间）；索引：`(user_id, status)`、`(status, slot_time)` |
+| `idempotency_records`（幂等记录） | MCP 工具调用幂等保障（同键同参回放，同键异参冲突） | 联合主键 `(scope, idem_key)`（幂等作用域 + 幂等键）、`request_hash`（请求参数规范哈希）、`response_json`（首次调用的响应 JSON）、`created_at`（创建时间） |
+| `outbox_events`（Outbox 事件） | Outbox 事务消息：业务变更同事务落库，异步投递 RabbitMQ | `id`（事件 ID，主键，`evt_` 前缀）、`aggregate_type`（聚合类型：commitment/booking）、`aggregate_id`（聚合 ID）、`event_type`（事件类型，如 commitment.created / booking.status_changed）、`payload_json`（事件负载 JSON，含事件信封）、`status`（投递状态：PENDING=待投递 \| PUBLISHED=已投递 \| DEAD=死信）、`attempts`（已尝试次数）、`last_error`（最近一次失败原因）、`created_at`（创建时间）、`next_retry_at`（下次重试时间）、`published_at`（投递完成时间）；索引：`(status, next_retry_at)`、`(aggregate_type, aggregate_id)` |
+| `reconciliation_runs`（对账执行记录） | 对账任务执行报告留档（过期清理、Outbox 补投） | `id`（对账记录 ID，主键，`rec_` 前缀）、`trigger_source`（触发来源：scheduler=定时任务 \| mcp_tool=工具调用）、`report_json`（对账报告 JSON）、`created_at`（创建时间） |
 
 ---
 
